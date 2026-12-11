@@ -134,6 +134,10 @@ pub(crate) struct ViewState {
     pub(crate) overflow: Option<nsh_core::Bounds<Points>>,
     /// Running layout / style transitions and keyframes.
     pub(crate) live: Option<Box<crate::transition::Live>>,
+    /// The view's blurred `backdropFilter` image, once it is drawn
+    /// ([`crate::backdrop`]), boxed: a view without one pays a pointer.
+    #[cfg(feature = "backdrop")]
+    pub(crate) backdrop: Option<Box<crate::backdrop::Cache>>,
 }
 
 impl ViewState {
@@ -164,6 +168,8 @@ impl ViewState {
             natives: Vec::new(),
             overflow: None,
             live: None,
+            #[cfg(feature = "backdrop")]
+            backdrop: None,
         }
     }
 

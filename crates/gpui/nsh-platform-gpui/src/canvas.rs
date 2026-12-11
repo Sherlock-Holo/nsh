@@ -70,7 +70,10 @@ use std::{
     cell::RefCell,
     f64::consts::{PI, TAU},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use gpui::{Font, FontStyle, Hsla, RenderImage, TextRun, WindowTextSystem, px};
@@ -447,7 +450,7 @@ fn try_pixmap(width: u32, height: u32) -> Option<sk::Pixmap> {
 }
 
 /// GPUI's straight BGRA pixels as a pixmap.
-fn premultiplied(width: u32, height: u32, bgra: &[u8]) -> Result<sk::Pixmap, String> {
+pub(crate) fn premultiplied(width: u32, height: u32, bgra: &[u8]) -> Result<sk::Pixmap, String> {
     let mut pixmap = sk::Pixmap::new(width, height).ok_or("an empty image")?;
     if bgra.len() < width as usize * height as usize * 4 {
         return Err("an image of the wrong size".into());
@@ -2143,6 +2146,18 @@ static REGISTERED_FONTS: std::sync::Mutex<Vec<Arc<[u8]>>> = std::sync::Mutex::ne
 pub(crate) fn font_registered(data: &[u8]) {
     let mut fonts = REGISTERED_FONTS.lock().unwrap_or_else(|e| e.into_inner());
     fonts.push(Arc::from(data));
+    FONTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts the times the fonts glyph outlines are read from changed (the
+/// system's found, a font registered): a sample of glyphs made before is
+/// made again after.
+static FONTS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// [`FONTS_EPOCH`].
+#[cfg(feature = "backdrop")]
+pub(crate) fn fonts_epoch() -> u64 {
+    FONTS_EPOCH.load(Ordering::Relaxed)
 }
 
 /// The font files canvas text is outlined from (any thread: canvas
@@ -2350,6 +2365,7 @@ fn load_fonts(fonts: &mut Fonts) {
 /// The system's fonts were found (main thread): canvases that drew text
 /// without them draw again.
 fn fonts_loaded() {
+    FONTS_EPOCH.fetch_add(1, Ordering::Relaxed);
     // Turned text drew upright glyphs until now ([`glyph_outline`]).
     crate::rt::on_app(|cx| cx.refresh_windows());
     let waiting = WAITING.with_borrow_mut(std::mem::take);
@@ -2824,7 +2840,7 @@ fn shadow_pixels(
 
 /// The sizes of three box blurs that together come close to a Gaussian of
 /// standard deviation `sigma`.
-fn box_sizes(sigma: f64) -> [usize; 3] {
+pub(crate) fn box_sizes(sigma: f64) -> [usize; 3] {
     let n = 3.0;
     let ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
     let mut lower = ideal.floor() as usize;
@@ -2840,7 +2856,7 @@ fn box_sizes(sigma: f64) -> [usize; 3] {
 }
 
 /// Blurs `alpha` (`w` × `h`) with three box blurs each way.
-fn blur(alpha: &mut [u8], w: usize, h: usize, sigma: f64) {
+pub(crate) fn blur(alpha: &mut [u8], w: usize, h: usize, sigma: f64) {
     let mut tmp = vec![0u8; alpha.len()];
     for size in box_sizes(sigma) {
         let r = size / 2;

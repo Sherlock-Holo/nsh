@@ -2312,6 +2312,8 @@ impl Element for WindowElement {
         let see_through = w.flag(|a| a.transparent, false)
             || w.attribute(|a| a.backdrop)
                 .is_some_and(|b| b != Backdrop::None);
+        #[cfg(feature = "backdrop")]
+        let mut seed = None;
         if !see_through {
             let background = match &*surface.host_theme.borrow() {
                 Some(theme) if dark => theme.background.dark.into(),
@@ -2319,6 +2321,10 @@ impl Element for WindowElement {
                 None => crate::system::window_background(&surface),
             };
             window.paint_quad(gpui::fill(bounds, crate::render::hsla(background)));
+            #[cfg(feature = "backdrop")]
+            {
+                seed = Some(background);
+            }
         }
         crate::events::install(
             &surface,
@@ -2335,8 +2341,18 @@ impl Element for WindowElement {
             crate::canvas::begin_pass(surface.key());
             let mut dcx = crate::render::DrawCx::new(window, cx, bounds, dark);
             let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            #[cfg(feature = "backdrop")]
+            crate::backdrop::begin(
+                &mut dcx,
+                &w.view,
+                origin,
+                if see_through { None } else { seed },
+                surface.has_backdrops.get(),
+            );
             let local = crate::render::root_matrix(&w.view, origin);
             crate::render::draw_view(&mut dcx, &w.view, Mat4::new(), local);
+            #[cfg(feature = "backdrop")]
+            crate::backdrop::end(&mut dcx);
             std::mem::take(&mut dcx.drawn)
         };
         crate::surface::place_items(&w.placed, drawn);

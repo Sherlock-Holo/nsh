@@ -20,7 +20,7 @@ js = ["nsh-engine/js-core"]
 # agent. It leaves the optional parts as the build has them, so an embedding
 # app's development build runs its apps with the parts of its release build. A
 # development host that runs any app turns the parts on itself.
-dev = ["js", "dep:nsh-dev", "dep:nsh-testing"]
+dev = ["js", "dep:nsh-dev", "dep:nsh-testing", "backdrop"]
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, the shader transitions
 # of pages and dialogs), on naga and wgpu. Without it they draw nothing.
 shader = ["nsh-engine/shader"]
@@ -48,7 +48,14 @@ crypto = ["js", "nsh-engine/crypto"]
 # Screenshots on macOS and Windows (`nsh test --target gpui`'s): GPUI
 # renders the window's frame offscreen (its `test-support`; development
 # hosts only).
-shot = ["gpui/test-support", "gpui_platform/test-support"]
+shot = ["gpui/test-support", "gpui_platform/test-support", "backdrop"]
+# `backdropFilter` (frosted glass): what is behind a view, sampled and
+# filtered offscreen and drawn under its background. Not in `default` (an
+# app opts in); `dev` and `shot` turn it on, and it is off at run time with
+# `NSH_BACKDROP=0` for a build that has it. The blur radius and the other
+# filters are the app's `backdropFilter` style: the backend adds no radius
+# of its own.
+backdrop = []
 # Compile GPUI's Metal shaders at run time (macOS), so building needs no Metal
 # Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
 runtime-shaders = ["gpui_platform/runtime_shaders"]

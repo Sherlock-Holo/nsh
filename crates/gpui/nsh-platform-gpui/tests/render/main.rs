@@ -327,6 +327,319 @@ const ZOOMED: &[((f32, f32), [u8; 3], &str)] = &[
     ((230.0, 100.0), WHITE, "outside the scroll view"),
 ];
 
+/// A frosted-glass bar over two colors: red left, green right, a rounded
+/// translucent bar across them, with `backdropFilter` or without (the
+/// before state).
+fn backdrop_app(filter: bool) -> String {
+    let filter = if filter {
+        r#", backdropFilter: "blur(10px)""#
+    } else {
+        ""
+    };
+    format!(
+        r##"
+import {{ mount, View }} from "nsh";
+
+function App() {{
+  return (
+    <View style={{{{ flex: 1, backgroundColor: "#ffffff" }}}}>
+      <View style={{{{ position: "absolute", left: 20, top: 20, width: 100, height: 80, backgroundColor: "#ff0000" }}}} />
+      <View style={{{{ position: "absolute", left: 120, top: 20, width: 100, height: 80, backgroundColor: "#00ff00" }}}} />
+      <View style={{{{ position: "absolute", left: 30, top: 40, width: 180, height: 40, borderRadius: 20, backgroundColor: "rgba(0, 0, 0, 0.25)" {filter} }}}} />
+    </View>
+  );
+}}
+mount(App);
+"##
+    )
+}
+
+/// A frosted bar over text: the glyphs behind it are sampled too (blurred
+/// ink still darkens the bar, where a backdrop built without them would
+/// show its tint alone).
+fn backdrop_text_app() -> String {
+    r##"
+import { mount, Text, View } from "nsh";
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <Text style={{ position: "absolute", left: 20, top: 20, width: 200, color: "#000000", fontSize: 28 }}>MMMMMMMM</Text>
+      <View style={{ position: "absolute", left: 20, top: 20, width: 200, height: 40, backgroundColor: "rgba(255, 255, 255, 0.5)", backdropFilter: "blur(2px)" }} />
+    </View>
+  );
+}
+mount(App);
+"##
+    .into()
+}
+
+/// The darkest pixel inside the bar (window points), in sum of channels.
+fn darkest(shot: &image::RgbaImage, scale: f32, (x, y): (f32, f32), (w, h): (f32, f32)) -> u32 {
+    let (x0, y0) = ((x * scale) as u32, (y * scale) as u32);
+    let (x1, y1) = (((x + w) * scale) as u32, ((y + h) * scale) as u32);
+    let mut dark = u32::MAX;
+    for py in y0..y1.min(shot.height()) {
+        for px in x0..x1.min(shot.width()) {
+            let p = shot.get_pixel(px, py).0;
+            dark = dark.min(u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]));
+        }
+    }
+    dark
+}
+
+/// Text behind a frosted bar is sampled: the bar is not its tint alone.
+fn backdrop_text(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &backdrop_text_app());
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        // The bar is white at 50% over white where no ink is: 765. Glyphs
+        // blurred by 2 points still leave darker pixels (the screenshot
+        // shows the first line blurred under the bar, the second sharp
+        // below it).
+        let dark = darkest(&shot, scale, (25.0, 22.0), (190.0, 36.0));
+        if dark < 650 {
+            if let Some(output) = output {
+                let path = output.join("backdrop-text.png");
+                shot.save(&path).unwrap();
+                println!("render: backdrop text screenshot: {}", path.display());
+            }
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                let path = output.join("backdrop-text-failed.png");
+                shot.save(&path).unwrap();
+                panic!(
+                    "text behind the bar was not sampled (darkest {dark}; screenshot: {})",
+                    path.display()
+                );
+            }
+            panic!("text behind the bar was not sampled (darkest {dark})");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Two bars over different colors: each samples its own backdrop, from
+/// the one log the frame records.
+fn backdrop_two_app() -> String {
+    r##"
+import { mount, View } from "nsh";
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View style={{ position: "absolute", left: 20, top: 20, width: 100, height: 100, backgroundColor: "#ff0000" }} />
+      <View style={{ position: "absolute", left: 120, top: 20, width: 100, height: 100, backgroundColor: "#00ff00" }} />
+      <View style={{ position: "absolute", left: 30, top: 40, width: 70, height: 40, borderRadius: 12, backgroundColor: "rgba(0, 0, 0, 0.3)", backdropFilter: "blur(4px)" }} />
+      <View style={{ position: "absolute", left: 140, top: 40, width: 70, height: 40, borderRadius: 12, backgroundColor: "rgba(0, 0, 0, 0.3)", backdropFilter: "blur(4px)" }} />
+    </View>
+  );
+}
+mount(App);
+"##
+    .into()
+}
+
+fn backdrop_two(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &backdrop_two_app());
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let left = pixel(&shot, scale, (65.0, 60.0));
+        let right = pixel(&shot, scale, (175.0, 60.0));
+        if left[0] > 150 && left[1] < 40 && right[1] > 150 && right[0] < 40 {
+            if let Some(output) = output {
+                let path = output.join("backdrop-two.png");
+                shot.save(&path).unwrap();
+                println!("render: backdrop two screenshot: {}", path.display());
+            }
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            panic!("two bars do not sample their own backdrops: {left:?} {right:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The bar blurs what is behind it: the red/green edge inside it mixes,
+/// the bar's rounded corner cuts the sample, and outside the bar nothing
+/// changes. The same bar without `backdropFilter` keeps the edge sharp.
+fn backdrop(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &backdrop_app(true));
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let at = |x: f32, y: f32| pixel(&shot, scale, (x, y));
+        let edge = at(120.0, 60.0);
+        let spread = at(110.0, 60.0);
+        let corner = at(31.0, 41.0);
+        let outside = at(25.0, 60.0);
+        let above = at(60.0, 35.0);
+        let mut wrong = Vec::new();
+        if !(edge[0] > 30 && edge[1] > 30) {
+            wrong.push(format!("the edge inside the bar is not mixed: {edge:?}"));
+        }
+        if !(spread[0] > 30 && spread[1] > 10) {
+            wrong.push(format!("the blur does not spread 10 points: {spread:?}"));
+        }
+        if !(corner[0] > 200 && corner[1] < 40) {
+            wrong.push(format!("the rounded corner shows the tint: {corner:?}"));
+        }
+        if !near(outside, RED) || !near(above, RED) {
+            wrong.push(format!(
+                "outside the bar changed: beside {outside:?}, above {above:?}"
+            ));
+        }
+        if wrong.is_empty() {
+            if let Some(output) = output {
+                let path = output.join("backdrop.png");
+                shot.save(&path).unwrap();
+                println!("render: backdrop screenshot: {}", path.display());
+            }
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                let path = output.join("backdrop-failed.png");
+                shot.save(&path).unwrap();
+                panic!("{} (screenshot: {})", wrong.join("; "), path.display());
+            }
+            panic!("{}", wrong.join("; "));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // The same bar without a backdrop: the tint is there, the edge sharp.
+    let window = open(cx, &backdrop_app(false));
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let left = pixel(&shot, scale, (118.0, 60.0));
+        let right = pixel(&shot, scale, (122.0, 60.0));
+        let wrong = if left[0] > 150 && left[1] < 40 && right[1] > 150 && right[0] < 40 {
+            None
+        } else {
+            Some(format!(
+                "without backdropFilter the edge is not sharp: {left:?} {right:?}"
+            ))
+        };
+        match wrong {
+            None => {
+                if let Some(output) = output {
+                    let path = output.join("backdrop-control.png");
+                    shot.save(&path).unwrap();
+                    println!("render: backdrop control screenshot: {}", path.display());
+                }
+                break;
+            }
+            Some(wrong) if start.elapsed() > Duration::from_secs(15) => panic!("{wrong}"),
+            Some(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Bands scrolled under a fixed frosted bar: the sample follows the
+/// content (the image is not stale), within a second.
+fn backdrop_scroll_app() -> String {
+    r##"
+import { mount, Scroll, View, type ScrollRef } from "nsh";
+
+let scroll!: ScrollRef;
+const BANDS = Array.from({ length: 30 }, (_, i) => i);
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <Scroll ref={scroll} style={{ position: "absolute", left: 20, top: 20, width: 200, height: 140 }}>
+        <View style={{ width: 200, height: 1200 }}>
+          {BANDS.map((i) => (
+            <View key={i} style={{ height: 40, backgroundColor: i % 2 ? "#ff0000" : "#0000ff" }} />
+          ))}
+        </View>
+      </Scroll>
+      <View style={{ position: "absolute", left: 20, top: 100, width: 200, height: 40, backgroundColor: "rgba(255, 255, 255, 0.2)", backdropFilter: "blur(8px)" }} />
+    </View>
+  );
+}
+mount(App);
+
+setTimeout(() => {
+  let y = 0;
+  setInterval(() => {
+    y = (y + 20) % 400;
+    scroll.scrollTo({ y, animated: false });
+  }, 32);
+}, 1200);
+"##
+    .into()
+}
+
+/// The bar's sample changes as the bands scroll under it: the blur is
+/// made again, not left cached.
+fn backdrop_scroll(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &backdrop_scroll_app());
+    let start = Instant::now();
+    // The first frames are before the content is mounted: wait for the
+    // bands under the bar to hold still a few frames, then watch them move.
+    let mut before: Option<[u8; 3]> = None;
+    let mut last = [0u8; 3];
+    let mut stable = 0;
+    let after = loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let now = pixel(&shot, scale, (120.0, 120.0));
+        if now == last {
+            stable += 1;
+        } else {
+            stable = 0;
+            last = now;
+        }
+        if let Some(first) = before {
+            let moved = first
+                .iter()
+                .zip(&now)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            if moved > 30 {
+                if let Some(output) = output {
+                    let path = output.join("backdrop-scroll.png");
+                    shot.save(&path).unwrap();
+                    println!("render: backdrop scroll screenshot: {}", path.display());
+                }
+                break now;
+            }
+        } else if stable >= 3 && now != [255, 255, 255] {
+            before = Some(now);
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!(
+                "the backdrop did not follow the scrolling bands: {:?} stayed",
+                before
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    println!(
+        "render: backdrop scrolled from {:?} to {:?}",
+        before.unwrap(),
+        after
+    );
+}
+
 fn main() {
     if !cfg!(feature = "js") {
         eprintln!("no JS engine here: skipped");
@@ -362,6 +675,16 @@ fn main() {
     }
     turned_text(&mut cx, output.as_deref());
     println!("render: text turns with its view: ok");
+    if cfg!(feature = "backdrop") {
+        backdrop(&mut cx, output.as_deref());
+        println!("render: backdropFilter blurs what is behind: ok");
+        backdrop_text(&mut cx, output.as_deref());
+        println!("render: a backdrop samples the glyphs behind it: ok");
+        backdrop_two(&mut cx, output.as_deref());
+        println!("render: two backdrops sample their own content: ok");
+        backdrop_scroll(&mut cx, output.as_deref());
+        println!("render: a backdrop follows scrolling content: ok");
+    }
     shows(
         &mut cx,
         &zoom_app(false, false),
@@ -374,8 +697,12 @@ fn main() {
         embedding_screenshots(&mut cx, output);
     }
     if std::env::var_os("NSH_RENDER_BENCH").is_some() {
-        zoom_frames(&mut cx);
-        long_input_frames(&mut cx);
+        backdrop_frames(&mut cx);
+        // `NSH_RENDER_BENCH=backdrop` measures only the backdrop fixtures.
+        if std::env::var("NSH_RENDER_BENCH").as_deref() != Ok("backdrop") {
+            zoom_frames(&mut cx);
+            long_input_frames(&mut cx);
+        }
     }
 }
 
@@ -579,6 +906,37 @@ fn zoom_frames(cx: &mut HeadlessAppContext) {
         let mean = times.iter().sum::<f64>() / times.len() as f64;
         println!(
             "render: {what}: mean {mean:.2} ms, median {:.2} ms, p95 {:.2} ms, max {:.2} ms a frame ({changed} of 12 samples changed)",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100],
+            times[times.len() - 1],
+        );
+    }
+}
+
+/// What a frame costs with a frosted bar at rest (the image cached), with
+/// the same bar without a filter, and with bands scrolling under it (the
+/// image made again): `NSH_RENDER_BENCH=1`.
+fn backdrop_frames(cx: &mut HeadlessAppContext) {
+    for (what, code, scrolling) in [
+        ("bar without a filter", backdrop_app(false), false),
+        ("bar at rest", backdrop_app(true), false),
+        ("bar over scrolling bands", backdrop_scroll_app(), true),
+    ] {
+        let window = open(cx, &code);
+        let warm = Instant::now();
+        while warm.elapsed() < Duration::from_secs(1) {
+            draw(cx, window);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let mut times = Vec::new();
+        while times.len() < 240 {
+            times.push(draw(cx, window).as_secs_f64() * 1e3);
+            std::thread::sleep(Duration::from_millis(if scrolling { 8 } else { 4 }));
+        }
+        times.sort_by(f64::total_cmp);
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        println!(
+            "render: backdrop {what}: mean {mean:.2} ms, median {:.2} ms, p95 {:.2} ms, max {:.2} ms a frame",
             times[times.len() / 2],
             times[times.len() * 95 / 100],
             times[times.len() - 1],

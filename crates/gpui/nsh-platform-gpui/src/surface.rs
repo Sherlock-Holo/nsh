@@ -214,6 +214,11 @@ pub(crate) struct Surface {
     /// ([`crate::text_input::window_visibility`]). Kept across the app's
     /// reloads, which do not change the window's visibility.
     pub(crate) window_hidden: Cell<bool>,
+    /// A style set `backdropFilter`: the tree is looked through for
+    /// backdrops each frame ([`crate::backdrop`]). False for an app that
+    /// never does.
+    #[cfg(feature = "backdrop")]
+    pub(crate) has_backdrops: Cell<bool>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
@@ -337,6 +342,8 @@ impl Surface {
             input_hovered: Cell::new(false),
             window_focus_requested: Cell::new(false),
             window_hidden: Cell::new(false),
+            #[cfg(feature = "backdrop")]
+            has_backdrops: Cell::new(false),
             environment: Cell::new(environment),
             appearance: Cell::default(),
             js_frame: Cell::new(false),
@@ -517,6 +524,8 @@ impl Surface {
         self.js_frame.set(false);
         self.frame_clients.borrow_mut().clear();
         self.restep.set(false);
+        #[cfg(feature = "backdrop")]
+        self.has_backdrops.set(false);
         // The timer waiting finds it no longer kept.
         self.keeper.set(None);
         self.events_sent.set(0);

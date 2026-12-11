@@ -29,6 +29,11 @@
 //! one (emoji, a font whose file is not found) are placed at their mapped
 //! origins, upright, and images are turned by `image::turn`.
 //!
+//! A view whose style has `backdropFilter` (the `backdrop` feature) draws
+//! the content under it blurred: the primitives painted
+//! before its background are logged as they are painted, replayed offscreen
+//! when the view is reached and painted back under its background.
+//!
 //! Clips are rectangles in window coordinates (GPUI's content masks),
 //! intersected as they nest. A clip that is rounded or not axis-aligned
 //! is also kept as a convex polygon that paths are cut to exactly, and the
@@ -120,6 +125,10 @@ pub(crate) struct DrawCx<'a> {
     /// Paths painted in this pass, and milliseconds spent rasterizing
     /// canvases, while frame statistics are kept ([`crate::stats`]).
     pub(crate) measured: Option<(u32, f64)>,
+    /// The primitives painted this frame and the `backdropFilter` views
+    /// that need them ([`crate::backdrop`]).
+    #[cfg(feature = "backdrop")]
+    pub(crate) recorder: crate::backdrop::Recorder,
 }
 
 impl<'a> DrawCx<'a> {
@@ -146,6 +155,8 @@ impl<'a> DrawCx<'a> {
             saved: Vec::new(),
             drawn: Vec::new(),
             measured: None,
+            #[cfg(feature = "backdrop")]
+            recorder: Default::default(),
         }
     }
 
@@ -405,6 +416,30 @@ impl<'a> DrawCx<'a> {
     }
 
     /// Runs `f` with the window inside the current clip.
+    ///
+    /// With `backdrop` (the feature), the window is wrapped in a
+    /// [`crate::backdrop::PaintWindow`]: it logs the primitives a
+    /// `backdropFilter` view needs, then paints them as GPUI does. The
+    /// closers' code is the same either way (the wrapper derefs to
+    /// [`Window`]).
+    #[cfg(feature = "backdrop")]
+    pub(crate) fn paint<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::backdrop::PaintWindow<'_>, &mut App) -> R,
+    ) -> R {
+        let mask = ContentMask { bounds: self.clip };
+        let clip = crate::backdrop::Clip::new(self.clip, self.clip_polygon.clone());
+        let app = &mut *self.app;
+        let window = &mut *self.window;
+        let recorder = &mut self.recorder;
+        window.with_content_mask(Some(mask), |window| {
+            let mut sink = crate::backdrop::PaintWindow::new(window, recorder, clip);
+            f(&mut sink, app)
+        })
+    }
+
+    /// Runs `f` with the window inside the current clip.
+    #[cfg(not(feature = "backdrop"))]
     pub(crate) fn paint<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         let mask = ContentMask { bounds: self.clip };
         let app = &mut *self.app;
@@ -490,6 +525,8 @@ impl<'a> DrawCx<'a> {
         let mut builder = gpui::PathBuilder::fill()
             .with_style(gpui::PathStyle::Fill(gpui::FillOptions { fill_rule: rule }));
         let mut any = false;
+        #[cfg(feature = "backdrop")]
+        let mut recorded: Vec<Vec<shape::Pt>> = Vec::new();
         for contour in contours {
             if contour.len() < 3 {
                 continue;
@@ -501,6 +538,10 @@ impl<'a> DrawCx<'a> {
                     continue;
                 }
             }
+            #[cfg(feature = "backdrop")]
+            if !self.recorder.is_empty() {
+                recorded.push(mapped.clone());
+            }
             let points: Vec<Point<Pixels>> =
                 mapped.iter().map(|&(x, y)| point(px(x), px(y))).collect();
             builder.add_polygon(&points, true);
@@ -508,6 +549,11 @@ impl<'a> DrawCx<'a> {
         }
         if !any {
             return;
+        }
+        #[cfg(feature = "backdrop")]
+        if !recorded.is_empty() {
+            let clip = crate::backdrop::Clip::new(self.clip, self.clip_polygon.clone());
+            self.recorder.path(&recorded, rule, c, &clip);
         }
         match builder.build() {
             Ok(path) => {
@@ -675,6 +721,10 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, local
     if let Some((rect, radii)) = clip_path {
         cx.push_clip_rounded(rect, radii.to_array().map(|r| r.0));
     }
+    // What is behind this view is exactly what was painted until now: it
+    // becomes the view's blurred backdrop, painted by its background.
+    #[cfg(feature = "backdrop")]
+    crate::backdrop::finish(cx, view);
     draw_content(cx, view, world);
     if clip_path.is_some() {
         cx.pop();
@@ -888,12 +938,25 @@ impl Element for SurfaceElement {
                 dcx.measured = Some((0, 0.0));
             }
             let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            #[cfg(feature = "backdrop")]
+            let seed =
+                (background.0 & 0xff != 0 && !surface.transparent.get()).then_some(background);
+            #[cfg(feature = "backdrop")]
+            crate::backdrop::begin(
+                &mut dcx,
+                &surface.root,
+                origin,
+                seed,
+                surface.has_backdrops.get(),
+            );
             draw_view(
                 &mut dcx,
                 &surface.root,
                 Mat4::new(),
                 root_matrix(&surface.root, origin),
             );
+            #[cfg(feature = "backdrop")]
+            crate::backdrop::end(&mut dcx);
             if let (Some(stats), Some((paths, canvas))) =
                 (surface.stats.borrow_mut().as_mut(), dcx.measured)
             {

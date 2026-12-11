@@ -32,10 +32,12 @@
 //! opacity, saturate, sepia) are color matrices applied to every color the
 //! view's subtree draws ([`DrawCx::push_color_matrix`]); images, which
 //! GPUI draws in color or gray only, turn gray under a desaturating
-//! filter. GPUI has no offscreen passes: `blur()`, `backdropFilter` and
-//! `mixBlendMode` are not drawn. `borderCurve: "continuous"` draws circular
-//! corners, matching the clip of the children; Android's `elevation` is
-//! Android only.
+//! filter. GPUI has no offscreen passes of its own: `blur()` and
+//! `mixBlendMode` are not drawn, while `backdropFilter` is, by the
+//! `backdrop` module (feature `backdrop`), which samples what is behind
+//! the view and paints it back under the background with the style's
+//! filters. `borderCurve: "continuous"` draws circular corners, matching
+//! the clip of the children; Android's `elevation` is Android only.
 
 mod gradient;
 pub(crate) mod shape;
@@ -437,6 +439,11 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
             }
         }
     }
+
+    // `backdropFilter`: the blurred content behind the view, under its
+    // background and content.
+    #[cfg(feature = "backdrop")]
+    crate::backdrop::draw(cx, state);
 
     let background = state.background();
     if !background.is_transparent() {

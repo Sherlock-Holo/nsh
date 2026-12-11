@@ -16,6 +16,9 @@
 //!   ([`text`]).
 //! - Native animations and JS frame requests tick on the window's frames
 //!   while something animates.
+//! - `backdropFilter` (feature `backdrop`, off by default): the content
+//!   behind a view is sampled as it is painted, filtered offscreen and
+//!   drawn under the view's background (the `backdrop` module).
 //!
 //! [`AppView`] is one surface as a GPUI view (`Entity<AppView>`), to put
 //! anywhere in a GPUI app's element tree; [`run_app`] opens one in a
@@ -30,6 +33,8 @@ mod access;
 mod agent;
 mod animation;
 mod app;
+#[cfg(feature = "backdrop")]
+mod backdrop;
 mod canvas;
 mod chrome;
 mod decor;
