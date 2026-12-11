@@ -786,6 +786,10 @@ mod player {
         let color = cx.color(color);
         let anchor = cx.map(right, cy);
         let text = gpui::SharedString::from(text.to_owned());
+        // Shaped and painted by GPUI's text system directly, not logged for
+        // a backdrop: a backdrop over it leaves it unblurred rather than
+        // erasing it. The time strings are short.
+        cx.unsampled(cx.rect(right - 200.0, cy - 10.0, 200.0, 20.0));
         cx.paint(|window, app| {
             let run = gpui::TextRun {
                 len: text.len(),

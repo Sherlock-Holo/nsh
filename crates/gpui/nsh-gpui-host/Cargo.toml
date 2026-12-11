@@ -14,7 +14,9 @@ workspace = true
 [features]
 # Compile GPUI's Metal shaders at run time: builds on macOS without a Metal Toolchain.
 runtime-shaders = ["nsh-platform-gpui/runtime-shaders"]
-# `backdropFilter` in the apps this host runs (frosted glass).
+# `backdropFilter` in the apps this host runs (frosted glass). The
+# `nsh-platform-gpui` dependency below turns it on for this host; the
+# feature stays so a build that asks for it explicitly works.
 backdrop = ["nsh-platform-gpui/backdrop"]
 
 [dependencies]
@@ -22,14 +24,14 @@ log.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 nsh-base.workspace = true
-nsh-platform-gpui = { workspace = true, features = ["dev", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "webview"] }
+nsh-platform-gpui = { workspace = true, features = ["dev", "backdrop", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "webview"] }
 nsh-dev.workspace = true
 nsh-engine = { workspace = true, features = ["js"] }
 
 # Offscreen `shot` script steps (Linux reads the window from the X server).
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
-nsh-platform-gpui = { workspace = true, features = ["dev", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "shot", "webview"] }
+nsh-platform-gpui = { workspace = true, features = ["dev", "backdrop", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "shot", "webview"] }
 
 # Videos play through GStreamer, which Linux desktops have.
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-gpui = { workspace = true, features = ["dev", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "webview", "video"] }
+nsh-platform-gpui = { workspace = true, features = ["dev", "backdrop", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg", "net", "webview", "video"] }

@@ -421,21 +421,32 @@ impl<'a> DrawCx<'a> {
     /// [`crate::backdrop::PaintWindow`]: it logs the primitives a
     /// `backdropFilter` view needs, then paints them as GPUI does. The
     /// closers' code is the same either way (the wrapper derefs to
-    /// [`Window`]).
+    /// [`Window`]). The clip is only hashed when a primitive is actually
+    /// logged, so a frame with no backdrop pays nothing for it.
     #[cfg(feature = "backdrop")]
     pub(crate) fn paint<R>(
         &mut self,
         f: impl FnOnce(&mut crate::backdrop::PaintWindow<'_>, &mut App) -> R,
     ) -> R {
         let mask = ContentMask { bounds: self.clip };
-        let clip = crate::backdrop::Clip::new(self.clip, self.clip_polygon.clone());
+        let clip_polygon = self.clip_polygon.clone();
         let app = &mut *self.app;
         let window = &mut *self.window;
         let recorder = &mut self.recorder;
         window.with_content_mask(Some(mask), |window| {
-            let mut sink = crate::backdrop::PaintWindow::new(window, recorder, clip);
+            let mut sink =
+                crate::backdrop::PaintWindow::new(window, recorder, mask.bounds, clip_polygon);
             f(&mut sink, app)
         })
+    }
+
+    /// Marks the backdrops whose view meets `bounds` as unable to sample
+    /// what is about to be painted there (see [`crate::backdrop`]).
+    pub(crate) fn unsampled(&mut self, bounds: Bounds<Pixels>) {
+        #[cfg(feature = "backdrop")]
+        self.recorder.unsampled(bounds);
+        #[cfg(not(feature = "backdrop"))]
+        let _ = bounds;
     }
 
     /// Runs `f` with the window inside the current clip.

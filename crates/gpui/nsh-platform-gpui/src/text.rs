@@ -2831,6 +2831,11 @@ fn stroke(
                     }
                 }
                 let c = cx.color(color);
+                // A stroked path is not logged for a backdrop (see
+                // `backdrop::PaintWindow`): a backdrop over it leaves it
+                // unblurred rather than painting an image that erases it.
+                let b = cx.rect(x, mid - amplitude - t, width, 2.0 * amplitude + 2.0 * t);
+                cx.unsampled(b);
                 match path.build() {
                     Ok(path) => cx.paint(|window, _| window.paint_path(path, c)),
                     Err(err) => log::debug!("text: no wavy line: {err}"),

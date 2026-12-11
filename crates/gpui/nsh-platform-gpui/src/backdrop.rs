@@ -6,7 +6,9 @@
 //! records what the surface paints instead: each primitive drawn through
 //! [`PaintWindow`] (the door [`DrawCx::paint`] hands out) is logged with the
 //! clip it was drawn under, one shared log per frame, and only if it meets
-//! the sample region of some backdrop of this frame.
+//! the sample region of some backdrop of this frame. A window with many
+//! frosted views (a list, a grid) puts those regions in a coarse grid, so a
+//! primitive tests the backdrops around it rather than all of them.
 //!
 //! When the traversal reaches a view with `backdropFilter`, [`finish`] takes
 //! the log up to that point (exactly what was painted under the view),
@@ -21,19 +23,29 @@
 //! The image is cached in [`ViewState::backdrop`] with a key of the sample
 //! region, the filters, the element's opacity and color matrix and a hash
 //! of the logged primitives: a frame that changes nothing under the view
-//! reuses it, while scrolling, moving or animating content re-linearizes
-//! nothing, since the hash covers the primitives that meet the region.
+//! reuses it. Scrolling or animating what is behind the view changes the
+//! logged primitives, so the image is made again; scrolling the view itself
+//! moves its sample region and does the same.
 //!
-//! Known limits, documented with the backend: a backdrop that is not
-//! axis-aligned (rotated, skewed, projected) is not drawn; glyphs' color
-//! emoji, GPUI elements hosted by `crate::native` and `paint_svg` masks are
-//! not sampled; a quad's gradient background (NSH draws its own gradients as
-//! images) is not sampled and a dashed quad border is replayed solid;
-//! another surface's content (or the host's, in a transparent window) is not
-//! behind the surface and is not sampled.
+//! Some content GPUI paints cannot be replayed here (an emoji bitmap, a
+//! GPUI element hosted by `crate::native`, a `paint_svg` sprite, another
+//! surface's content). The image starts from the window color, so painting
+//! it over such content would erase it. A backdrop whose view box meets
+//! any such content is therefore not drawn in that frame: the view shows
+//! what is really behind it, unblurred, and [`finish`] logs it at debug
+//! level. The rest of the limits: a backdrop that is not axis-aligned
+//! (rotated, skewed, projected) is not drawn; a quad's gradient background
+//! (NSH draws its own gradients as images) also skips the backdrop, and a
+//! dashed quad border is replayed solid; content in another surface (or the
+//! host's, in a transparent window) is not behind the surface and is not
+//! sampled.
+
+mod filters;
+mod grid;
+mod paint;
+mod replay;
 
 use std::{
-    ops::{Deref, DerefMut},
     rc::Rc,
     sync::{
         Arc, OnceLock,
@@ -42,11 +54,14 @@ use std::{
     time::Instant,
 };
 
+use filters::{apply_filters, apply_matrix, scale_alpha};
 use gpui::{
-    Bounds, BoxShadow, Corners, FillRule, FontId, GlyphId, Hsla, PaintQuad, Pixels, Point,
-    RenderImage, TextSystem, Window, point, px, size,
+    Bounds, BoxShadow, FillRule, FontId, GlyphId, Hsla, Pixels, Point, RenderImage, point, px, size,
 };
+use grid::Grid;
 use nsh_core::{Color, Filter, NodeId, ViewStyle};
+pub(crate) use paint::PaintWindow;
+use replay::rasterize;
 use rustc_hash::FxHashMap;
 use tiny_skia as sk;
 
@@ -59,13 +74,27 @@ use crate::{
     view::{NshView, ViewState},
 };
 
-/// The largest sample pixmap: larger backdrops (or regions) drop resolution
-/// first, then their blur (with a debug log), rather than spend a frame on
-/// pixels no one sees.
+/// The largest sample pixmap: larger backdrops (or regions) are sampled at a
+/// lower resolution first, and not drawn at all once [`MAX_DOWNSAMPLE`] is
+/// reached (with a debug log), rather than spend a frame on pixels no one
+/// sees.
 const MAX_PIXELS: u32 = 1_000_000;
 
 /// The most a sample can be reduced before the region is skipped.
 const MAX_DOWNSAMPLE: u32 = 16;
+
+/// The backdrops a frame needs before a spatial grid is worth building.
+const GRID_MIN_ACTIVES: usize = 8;
+
+/// The bytes of decoded images kept for one frame's replays: a list that
+/// shows the same picture (icons, avatars) then converts it once, not once
+/// per view and per backdrop.
+const MAX_IMAGE_CACHE: usize = 16 * 1024 * 1024;
+
+/// The largest sample pixmap kept for reuse. A bigger one is made again on
+/// the next miss (the texture stays): a view's cache then holds the image
+/// it draws, not a second copy of its pixels.
+const MAX_KEPT_PIXMAP: usize = 1 << 20;
 
 /// An open recording's `end` (not finished yet).
 const OPEN: usize = usize::MAX;
@@ -110,19 +139,22 @@ pub(crate) fn style_changed(surface: &Surface, view: &NshView, old: &ViewStyle, 
 /// A cached blurred backdrop.
 #[derive(Default)]
 pub(crate) struct Cache {
-    /// What it was made from (`None`: not reusable, e.g. content this
-    /// module cannot hash).
+    /// What it was made from (`None`: nothing made yet).
     key: Option<Key>,
     /// The image painted, and the region of the window it covers
     /// (points).
     texture: Option<Texture>,
     region: Bounds<Pixels>,
     /// The pixmap it was made in, to reuse when the region keeps its
-    /// size.
+    /// size (only while it is small enough to be worth keeping).
     pixmap: Option<sk::Pixmap>,
     /// The [`Recorder::frame`] it was finished in: an image is only drawn
     /// in the frame that made or reused it, never stale.
     frame: u64,
+    /// True while the view was last skipped because content under it
+    /// cannot be sampled ([`Recorder::unsampled`]): its debug log is written
+    /// once per such run, not every frame.
+    skipped: bool,
 }
 
 /// A cached backdrop's inputs.
@@ -255,9 +287,13 @@ enum Kind {
 }
 
 /// One backdrop of this frame.
+#[derive(Clone, Copy)]
 struct Active {
     /// The view it belongs to (`finish` finds it).
     id: NodeId,
+    /// The view's box, in window points: where its image shows. Content
+    /// this module cannot sample that meets it skips the backdrop.
+    view: Bounds<Pixels>,
     /// The region sampled, in window points (how big the image is).
     region: Bounds<Pixels>,
     /// The same region in sample pixels.
@@ -271,15 +307,32 @@ struct Active {
     end: usize,
     /// The primitives logged under it.
     hash: u64,
-    /// False once it logged a path (whose shape this module does not hash
-    /// cheaply): it is drawn, but never reused.
-    cacheable: bool,
+    /// True once content this module cannot replay was painted over the
+    /// view's box ([`Recorder::unsampled`]): its image would erase that
+    /// content, so it is not drawn this frame.
+    unsampled: bool,
 }
 
 /// The primitives of this frame and the backdrops waiting for them.
 pub(crate) struct Recorder {
     active: Vec<Active>,
     ops: Vec<Logged>,
+    /// Decoded images the replays of this frame use, by
+    /// `(RenderImage::id, frame)`.
+    images: ImageCache,
+    /// Every open backdrop's region in one box: most primitives miss it and
+    /// skip the per-backdrop test.
+    union: Option<Bounds<Pixels>>,
+    /// The open backdrops in a coarse grid, when there are enough of them
+    /// for the per-backdrop test to matter (large windows, many cards).
+    grid: Option<Grid>,
+    /// Each backdrop's index by view id: `finish` finds it in constant time.
+    ids: FxHashMap<NodeId, usize>,
+    /// `queried[index]` is the last query that tested that backdrop, so an
+    /// index in several grid cells is tested once.
+    queried: Vec<u64>,
+    /// The query counter ([`Recorder::queried`]).
+    queries: u64,
     /// The window color the sample starts from.
     base: Color,
     /// The window's scale factor.
@@ -292,11 +345,56 @@ pub(crate) struct Recorder {
     frame: u64,
 }
 
+/// GPUI images as tiny-skia pixmaps, decoded once per frame: a picture
+/// drawn by several views (or under several backdrops) is converted once.
+#[derive(Default)]
+struct ImageCache {
+    sources: FxHashMap<(u64, usize), sk::Pixmap>,
+    bytes: usize,
+}
+
+impl ImageCache {
+    /// The pixels of `image`'s frame, converted (BGRA, straight, to
+    /// tiny-skia's premultiplied RGBA).
+    fn source(&mut self, image: &Arc<RenderImage>, frame: usize) -> Option<&sk::Pixmap> {
+        let key = (image.id.0 as u64, frame);
+        if !self.sources.contains_key(&key) {
+            let size = image.size(frame);
+            let (width, height) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
+            let source =
+                crate::canvas::premultiplied(width, height, image.as_bytes(frame).unwrap_or(&[]))
+                    .ok()?;
+            let bytes = source.data().len();
+            if self.bytes + bytes > MAX_IMAGE_CACHE {
+                // One frame of replaying more images than this keeps the
+                // newest ones only: the pictures not kept are converted
+                // again if a later replay meets them.
+                self.sources.clear();
+                self.bytes = 0;
+            }
+            self.bytes += bytes;
+            self.sources.insert(key, source);
+        }
+        self.sources.get(&key)
+    }
+
+    fn clear(&mut self) {
+        self.sources.clear();
+        self.bytes = 0;
+    }
+}
+
 impl Default for Recorder {
     fn default() -> Self {
         Recorder {
             active: Vec::new(),
             ops: Vec::new(),
+            images: ImageCache::default(),
+            union: None,
+            grid: None,
+            ids: FxHashMap::default(),
+            queried: Vec::new(),
+            queries: 0,
             base: Color(0),
             scale: 1.0,
             spent: 0.0,
@@ -316,10 +414,98 @@ impl Recorder {
     fn reset(&mut self, base: Color, scale: f32) {
         self.active.clear();
         self.ops.clear();
+        self.images.clear();
+        self.union = None;
+        self.grid = None;
+        self.ids.clear();
+        self.queried.clear();
+        self.queries = 0;
         self.base = base;
         self.scale = scale;
         self.spent = 0.0;
         self.updates = 0;
+    }
+
+    /// Folds a primitive into `index`'s hash if the query has not tested it
+    /// and its region meets `bounds`.
+    fn meets(
+        &mut self,
+        index: usize,
+        query: u64,
+        bounds: &Bounds<Pixels>,
+        contribution: u64,
+        clip_hash: u64,
+    ) -> bool {
+        if self.queried.len() <= index {
+            self.queried.resize(index + 1, 0);
+        }
+        if self.queried[index] == query {
+            return false;
+        }
+        self.queried[index] = query;
+        let active = &mut self.active[index];
+        if active.end != OPEN || !active.region.intersects(bounds) {
+            return false;
+        }
+        // The hash covers what is drawn (the clip included) and only what
+        // a backdrop's region reaches.
+        active.hash = hash_u64(active.hash, contribution);
+        active.hash = hash_u64(active.hash, clip_hash);
+        true
+    }
+
+    /// Marks the backdrops whose view box `bounds` meets as unable to
+    /// sample what is about to be painted there (an emoji bitmap, a
+    /// `paint_svg` sprite, a hosted GPUI element): their images start from
+    /// the window color and would erase it, so they are not drawn.
+    pub(crate) fn unsampled(&mut self, bounds: Bounds<Pixels>) {
+        if self.active.is_empty() || bounds.is_empty() {
+            return;
+        }
+        if self.union.is_some_and(|union| !union.intersects(&bounds)) {
+            return;
+        }
+        let query = self.next_query();
+        let grid = self.grid.take();
+        match &grid {
+            Some(grid) if grid.cell_count(&bounds) * 2 < self.active.len() as u32 => {
+                grid.for_each(&bounds, &mut |index| {
+                    self.mark_unsampled(index as usize, query, &bounds);
+                });
+            }
+            _ => {
+                for index in 0..self.active.len() {
+                    self.mark_unsampled(index, query, &bounds);
+                }
+            }
+        }
+        self.grid = grid;
+    }
+
+    /// The next query's stamp: nonzero, so a fresh `queried` (all zero)
+    /// never matches it.
+    fn next_query(&mut self) -> u64 {
+        self.queries = self.queries.wrapping_add(1);
+        if self.queries == 0 {
+            self.queries = 1;
+        }
+        self.queries
+    }
+
+    /// Marks `index` if the query has not tested it and its view meets
+    /// `bounds`.
+    fn mark_unsampled(&mut self, index: usize, query: u64, bounds: &Bounds<Pixels>) {
+        if self.queried.len() <= index {
+            self.queried.resize(index + 1, 0);
+        }
+        if self.queried[index] == query {
+            return;
+        }
+        self.queried[index] = query;
+        let active = &mut self.active[index];
+        if active.end == OPEN && active.view.intersects(bounds) {
+            active.unsampled = true;
+        }
     }
 
     /// Logs a filled path: `contours` are in window points.
@@ -343,6 +529,10 @@ impl Recorder {
             return;
         }
         let bounds = Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0)));
+        // Copy the contours only for a backdrop that reaches them.
+        if self.active.is_empty() || self.union.is_some_and(|union| !union.intersects(&bounds)) {
+            return;
+        }
         self.push(
             Kind::Path {
                 contours: contours.to_vec(),
@@ -359,21 +549,27 @@ impl Recorder {
         if self.active.is_empty() || bounds.is_empty() {
             return;
         }
+        if self.union.is_some_and(|union| !union.intersects(&bounds)) {
+            return;
+        }
         let contribution = kind.hash(HASH_START);
+        let clip_hash = clip.content_hash();
         let mut meets = false;
-        // The hash covers what is drawn (the clip included) and only what
-        // a backdrop's region reaches.
-        for active in &mut self.active {
-            if active.end != OPEN || !active.region.intersects(&bounds) {
-                continue;
+        let query = self.next_query();
+        let grid = self.grid.take();
+        match &grid {
+            Some(grid) if grid.cell_count(&bounds) * 2 < self.active.len() as u32 => {
+                grid.for_each(&bounds, &mut |index| {
+                    meets |= self.meets(index as usize, query, &bounds, contribution, clip_hash);
+                });
             }
-            meets = true;
-            active.hash = hash_u64(active.hash, contribution);
-            active.hash = hash_u64(active.hash, clip.content_hash());
-            if matches!(kind, Kind::Path { .. }) {
-                active.cacheable = false;
+            _ => {
+                for index in 0..self.active.len() {
+                    meets |= self.meets(index, query, &bounds, contribution, clip_hash);
+                }
             }
         }
+        self.grid = grid;
         if meets {
             self.ops.push(Logged {
                 bounds,
@@ -408,7 +604,29 @@ impl Kind {
                 }
                 hash_hsla(hash, *border_color)
             }
-            Kind::Path { .. } => hash,
+            Kind::Path {
+                contours,
+                rule,
+                color,
+            } => {
+                hash = hash_u64(
+                    hash,
+                    match rule {
+                        FillRule::EvenOdd => 1,
+                        FillRule::NonZero => 2,
+                    },
+                );
+                hash = hash_hsla(hash, *color);
+                hash = hash_u64(hash, contours.len() as u64);
+                for contour in contours {
+                    hash = hash_u64(hash, contour.len() as u64);
+                    for &(x, y) in contour {
+                        hash = hash_f32(hash, x);
+                        hash = hash_f32(hash, y);
+                    }
+                }
+                hash
+            }
             Kind::Image {
                 bounds,
                 image_bounds,
@@ -482,6 +700,44 @@ pub(crate) fn begin(
     cx.recorder.reset(base, cx.scale);
     let world = crate::render::root_matrix(root, origin);
     scan(cx, root, world);
+    let (union, ids, count, grid) = {
+        let active = &cx.recorder.active;
+        let union = active
+            .iter()
+            .map(|active| active.region)
+            .reduce(union_bounds);
+        let ids = active
+            .iter()
+            .enumerate()
+            .map(|(index, active)| (active.id, index))
+            .collect();
+        let grid = if active.len() > GRID_MIN_ACTIVES {
+            union.and_then(|union| Grid::new(union, active.iter().map(|active| active.region)))
+        } else {
+            None
+        };
+        (union, ids, active.len(), grid)
+    };
+    cx.recorder.union = union;
+    cx.recorder.ids = ids;
+    cx.recorder.queried.clear();
+    cx.recorder.queried.resize(count, 0);
+    cx.recorder.queries = 0;
+    cx.recorder.grid = grid;
+}
+
+/// The box holding both `a` and `b`.
+fn union_bounds(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Bounds<Pixels> {
+    let (ax, ay, aw, ah) = rect_f32(&a);
+    let (bx, by, bw, bh) = rect_f32(&b);
+    let (x, y) = (ax.min(bx), ay.min(by));
+    Bounds::new(
+        point(px(x), px(y)),
+        size(
+            px((ax + aw).max(bx + bw) - x),
+            px((ay + ah).max(by + bh) - y),
+        ),
+    )
 }
 
 fn scan(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
@@ -494,17 +750,18 @@ fn scan(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
             return;
         }
         if has_filters(&state.style)
-            && let Some((scale, region, px, sample)) = sample_of(&state, &world, cx.scale)
+            && let Some(sample) = sample_of(&state, &world, cx.scale)
         {
             cx.recorder.active.push(Active {
                 id: state.id,
-                region,
-                px,
-                sample,
-                view_scale: scale,
+                view: sample.view,
+                region: sample.region,
+                px: sample.px,
+                sample: sample.sample,
+                view_scale: sample.scale,
                 end: OPEN,
                 hash: HASH_START,
-                cacheable: true,
+                unsampled: false,
             });
         }
     }
@@ -516,14 +773,25 @@ fn scan(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     });
 }
 
-/// Where `view` is sampled from: its transform scale, the region (window
-/// points) and in sample pixels, and the sample pixels per point. `None`
-/// where it is turned away from the viewer, or too large to sample.
-fn sample_of(
-    state: &ViewState,
-    world: &Mat4,
-    window_scale: f32,
-) -> Option<(f32, Bounds<Pixels>, [i32; 4], f32)> {
+/// Where a view is sampled from.
+struct Sample {
+    /// The view's box, in window points (where its image shows).
+    view: Bounds<Pixels>,
+    /// The view's transform scale (blur radii scale with it).
+    scale: f32,
+    /// The region sampled, in window points.
+    region: Bounds<Pixels>,
+    /// The region in sample pixels.
+    px: [i32; 4],
+    /// Sample pixels per point.
+    sample: f32,
+}
+
+/// Where `view` is sampled from: its transform scale, the view's box, the
+/// region (window points), the region in sample pixels and the sample
+/// pixels per point. `None` where it is turned away from the viewer, or too
+/// large to sample.
+fn sample_of(state: &ViewState, world: &Mat4, window_scale: f32) -> Option<Sample> {
     if !world.is_affine() {
         return None;
     }
@@ -540,6 +808,7 @@ fn sample_of(
     {
         return None;
     }
+    let view = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
     let region = Bounds::new(
         point(px(x - spread), px(y - spread)),
         size(px(w + 2.0 * spread), px(h + 2.0 * spread)),
@@ -574,7 +843,13 @@ fn sample_of(
             return None;
         }
         if pw * ph <= MAX_PIXELS as u64 {
-            return Some((view_scale, region, px, sample));
+            return Some(Sample {
+                view,
+                scale: view_scale,
+                region,
+                px,
+                sample,
+            });
         }
         if downsample >= MAX_DOWNSAMPLE {
             log::debug!("backdrop: a {pw}×{ph} sample is too large: not drawn");
@@ -612,68 +887,108 @@ pub(crate) fn finish(cx: &mut DrawCx<'_>, view: &NshView) {
         return;
     }
     let id = view.id();
-    let Some(at) = cx.recorder.active.iter().position(|a| a.id == id) else {
+    let Some(&at) = cx.recorder.ids.get(&id) else {
         return;
     };
-    let mut active = cx.recorder.active.swap_remove(at);
-    active.end = cx.recorder.ops.len();
+    if cx.recorder.active[at].end != OPEN {
+        return;
+    }
+    let end = cx.recorder.ops.len();
+    cx.recorder.active[at].end = end;
+    let mut active = cx.recorder.active[at];
+    active.end = end;
     if cx.culled() {
+        return;
+    }
+    // The view's own background covers the image completely when it paints
+    // opaque: after its color filters and opacity ([`DrawCx::color`], which
+    // is what `draw_background` fills with) its alpha is 1. Nothing to
+    // sample then.
+    if cx.color(view.state().background()).a >= 1.0 {
+        return;
+    }
+    if active.unsampled {
+        // Content under the view (an emoji bitmap, a hosted element, a
+        // `paint_svg` sprite) cannot be replayed: the image starts from the
+        // window color and would erase it. Leave the view showing what is
+        // really behind it, and keep the image for when it can be drawn.
+        let mut state = view.state_mut();
+        let cache = state
+            .backdrop
+            .get_or_insert_with(|| Box::new(Cache::default()));
+        if !cache.skipped {
+            log::debug!("backdrop: not drawn: content it cannot sample is under the view");
+            cache.skipped = true;
+        }
         return;
     }
     // The element's own group only: ancestors' opacity and color filters
     // are already in what was painted behind it (the sample), while the
     // element's own apply to the filtered backdrop too.
-    let (filters, opacity, matrix) = {
+    let (filters_hash, opacity, matrix, any_filters) = {
         let state = view.state();
         let filters = state
             .style
             .effects
             .as_deref()
-            .map(|e| e.backdrop_filters.clone())
-            .unwrap_or_default();
-        (filters, state.opacity(), crate::decor::color_matrix(&state))
+            .map_or(&[][..], |e| e.backdrop_filters.as_slice());
+        (
+            hash_filters(filters),
+            state.opacity(),
+            crate::decor::color_matrix(&state),
+            !filters.is_empty(),
+        )
     };
-    if filters.is_empty() {
+    if !any_filters {
         return;
     }
     let base = cx.recorder.base;
-    let system = cx.app.text_system().clone();
-    let fonts = crate::canvas::fonts_epoch();
     let key = Key {
         px: active.px,
         sample: active.sample,
         scale: active.view_scale,
-        filters: hash_filters(&filters),
+        filters: filters_hash,
         opacity,
         matrix: hash_matrix(matrix.as_ref()),
         base: base.0,
-        fonts,
+        fonts: crate::canvas::fonts_epoch(),
         content: active.hash,
     };
     let image_bounds = image_bounds(&active);
-    let mut cache = view
-        .state_mut()
-        .backdrop
-        .take()
-        .map(|cache| *cache)
-        .unwrap_or_default();
-    let hit = active.cacheable
-        && cache.key == Some(key)
-        && cache.texture.is_some()
-        && cache.region == image_bounds;
+    let hit = {
+        let state = view.state();
+        state.backdrop.as_deref().is_some_and(|cache| {
+            cache.key == Some(key) && cache.texture.is_some() && cache.region == image_bounds
+        })
+    };
     if hit {
-        cache.frame = cx.recorder.frame;
-        view.state_mut().backdrop = Some(Box::new(cache));
+        if let Some(cache) = view.state_mut().backdrop.as_mut() {
+            cache.frame = cx.recorder.frame;
+            cache.skipped = false;
+        }
         return;
     }
+    let filters = view
+        .state()
+        .style
+        .effects
+        .as_deref()
+        .map(|e| e.backdrop_filters.clone())
+        .unwrap_or_default();
+    let system = cx.app.text_system().clone();
     let started = Instant::now();
-    let ops = &cx.recorder.ops[..active.end];
+    let recorded = &mut cx.recorder;
+    let ops = &recorded.ops[..active.end];
+    let images = &mut recorded.images;
+    let mut state = view.state_mut();
+    let cache = state
+        .backdrop
+        .get_or_insert_with(|| Box::new(Cache::default()));
     let reuse = cache.pixmap.take().filter(|p| {
         p.width() == (active.px[2] - active.px[0]) as u32
             && p.height() == (active.px[3] - active.px[1]) as u32
     });
-    let Some(mut pixmap) = rasterize(ops, &active, base, &system, reuse) else {
-        view.state_mut().backdrop = Some(Box::new(cache));
+    let Some(mut pixmap) = rasterize(ops, &active, base, &system, reuse, images) else {
         return;
     };
     apply_filters(&mut pixmap, &filters, active.view_scale, active.sample);
@@ -682,21 +997,25 @@ pub(crate) fn finish(cx: &mut DrawCx<'_>, view: &NshView) {
     }
     scale_alpha(&mut pixmap, opacity);
     let Some(image) = upload(&pixmap) else {
-        view.state_mut().backdrop = Some(Box::new(cache));
         return;
     };
-    cache.key = active.cacheable.then_some(key);
+    cache.key = Some(key);
     cache.texture = Some(Texture::new(image));
     cache.region = image_bounds;
-    cache.pixmap = Some(pixmap);
+    cache.pixmap = (pixmap.data().len() <= MAX_KEPT_PIXMAP).then_some(pixmap);
     cache.frame = cx.recorder.frame;
-    view.state_mut().backdrop = Some(Box::new(cache));
+    cache.skipped = false;
     cx.recorder.spent += started.elapsed().as_secs_f64() * 1e3;
     cx.recorder.updates += 1;
 }
 
 /// Paints a view's cached backdrop under its background: the image covers
 /// the region sampled, shown through the view's rounded box.
+///
+/// GPUI clips an image to a content-mask rectangle and rounded corners,
+/// not to a convex polygon: like every image (see [`DrawCx::clip_rounded`]),
+/// a backdrop nested in more than one rounded clip follows the innermost
+/// one; the clip's rectangle still cuts it.
 pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let Some(cache) = state.backdrop.as_deref() else {
         return;
@@ -741,6 +1060,11 @@ pub(crate) fn end(cx: &mut DrawCx<'_>) {
     }
     cx.recorder.active.clear();
     cx.recorder.ops.clear();
+    cx.recorder.images.clear();
+    cx.recorder.grid = None;
+    cx.recorder.ids.clear();
+    cx.recorder.queried.clear();
+    cx.recorder.queries = 0;
     cx.recorder.spent = 0.0;
     cx.recorder.updates = 0;
 }
@@ -757,848 +1081,6 @@ fn image_bounds(active: &Active) -> Bounds<Pixels> {
             px((active.px[3] - active.px[1]) as f32 / active.sample),
         ),
     )
-}
-
-// --- Painting door -----------------------------------------------------------
-
-/// The window GPUI paints into, as `DrawCx::paint` hands it to a drawer: it
-/// logs the primitives a backdrop needs, then paints them as GPUI does.
-///
-/// Everything it does not override falls through to [`Window`] (`paint_path`,
-/// `paint_svg`, glyph emoji, `with_element_namespace`, text system, ...).
-/// A paint primitive a backdrop must sample is added here, with [`Window`]'s
-/// own signature, and nowhere else.
-pub(crate) struct PaintWindow<'a> {
-    window: &'a mut Window,
-    recorder: &'a mut Recorder,
-    clip: Clip,
-}
-
-impl<'a> PaintWindow<'a> {
-    pub(crate) fn new(window: &'a mut Window, recorder: &'a mut Recorder, clip: Clip) -> Self {
-        PaintWindow {
-            window,
-            recorder,
-            clip,
-        }
-    }
-
-    pub(crate) fn paint_quad(&mut self, quad: PaintQuad) {
-        if !self.recorder.is_empty() {
-            let background = quad.background.as_solid();
-            let bounds = quad.bounds;
-            let kind = Kind::Quad {
-                bounds,
-                radii: corners_array(quad.corner_radii),
-                background,
-                border_widths: edges_array(quad.border_widths),
-                border_color: quad.border_color,
-            };
-            self.recorder.push(kind, bounds, &self.clip);
-        }
-        self.window.paint_quad(quad)
-    }
-
-    pub(crate) fn paint_image(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        image_bounds: Bounds<Pixels>,
-        corner_radii: Corners<Pixels>,
-        data: Arc<RenderImage>,
-        frame_index: usize,
-        grayscale: bool,
-    ) -> anyhow::Result<()> {
-        if !self.recorder.is_empty() {
-            let visible = bounds.intersect(&image_bounds);
-            let kind = Kind::Image {
-                bounds,
-                image_bounds,
-                corners: corners_array(corner_radii),
-                image: data.clone(),
-                frame: frame_index,
-            };
-            self.recorder.push(kind, visible, &self.clip);
-        }
-        self.window.paint_image(
-            bounds,
-            image_bounds,
-            corner_radii,
-            data,
-            frame_index,
-            grayscale,
-        )
-    }
-
-    pub(crate) fn paint_glyph(
-        &mut self,
-        origin: Point<Pixels>,
-        font_id: FontId,
-        glyph_id: GlyphId,
-        font_size: Pixels,
-        color: Hsla,
-    ) -> anyhow::Result<()> {
-        if !self.recorder.is_empty() {
-            let s = f32::from(font_size);
-            // The origin is the glyph's baseline: its ink reaches about a
-            // size above it and a little below.
-            let bounds = Bounds::new(
-                point(origin.x - px(0.5 * s), origin.y - px(s)),
-                size(px(2.0 * s), px(1.5 * s)),
-            );
-            let kind = Kind::Glyph {
-                origin,
-                font: font_id,
-                glyph: glyph_id,
-                size: font_size,
-                color,
-            };
-            self.recorder.push(kind, bounds, &self.clip);
-        }
-        self.window
-            .paint_glyph(origin, font_id, glyph_id, font_size, color)
-    }
-
-    pub(crate) fn paint_drop_shadows(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        corner_radii: Corners<Pixels>,
-        shadows: &[BoxShadow],
-    ) {
-        for shadow in shadows.iter().filter(|s| !s.inset) {
-            self.log_shadow(bounds, corner_radii, shadow, false);
-        }
-        self.window
-            .paint_drop_shadows(bounds, corner_radii, shadows)
-    }
-
-    pub(crate) fn paint_inset_shadows(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        corner_radii: Corners<Pixels>,
-        shadows: &[BoxShadow],
-    ) {
-        for shadow in shadows.iter().filter(|s| s.inset) {
-            self.log_shadow(bounds, corner_radii, shadow, true);
-        }
-        self.window
-            .paint_inset_shadows(bounds, corner_radii, shadows)
-    }
-
-    fn log_shadow(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        corner_radii: Corners<Pixels>,
-        shadow: &BoxShadow,
-        inset: bool,
-    ) {
-        if self.recorder.is_empty() {
-            return;
-        }
-        let mut reach = bounds
-            + Point {
-                x: shadow.offset.x,
-                y: shadow.offset.y,
-            };
-        if !inset {
-            reach = reach.dilate(px(
-                f32::from(shadow.blur_radius) * 3.0 + f32::from(shadow.spread_radius)
-            ));
-        }
-        let kind = Kind::Shadow {
-            bounds,
-            radii: corners_array(corner_radii),
-            shadow: shadow.clone(),
-            inset,
-        };
-        self.recorder.push(kind, reach, &self.clip);
-    }
-}
-
-impl Deref for PaintWindow<'_> {
-    type Target = Window;
-
-    fn deref(&self) -> &Window {
-        self.window
-    }
-}
-
-impl DerefMut for PaintWindow<'_> {
-    fn deref_mut(&mut self) -> &mut Window {
-        self.window
-    }
-}
-
-// --- Replay ------------------------------------------------------------------
-
-/// Replays the logged primitives into a small pixmap the size of the
-/// sample region: the window color, then each primitive under its clip,
-/// then the style's filters.
-fn rasterize(
-    ops: &[Logged],
-    active: &Active,
-    base: Color,
-    system: &TextSystem,
-    reuse: Option<sk::Pixmap>,
-) -> Option<sk::Pixmap> {
-    let (x0, y0) = (active.px[0], active.px[1]);
-    let (w, h) = (
-        (active.px[2] - active.px[0]).max(1) as u32,
-        (active.px[3] - active.px[1]).max(1) as u32,
-    );
-    let mut pixmap = match reuse {
-        Some(mut p) if p.width() == w && p.height() == h => {
-            p.data_mut().fill(0);
-            p
-        }
-        _ => sk::Pixmap::new(w, h)?,
-    };
-    let sample = active.sample;
-    let origin = (x0 as f32 / sample, y0 as f32 / sample);
-    if let Some(color) = solid_color(base) {
-        pixmap.fill(color);
-    }
-    let mut masks: FxHashMap<ClipKey, Option<sk::Mask>> = FxHashMap::default();
-    for op in ops {
-        if !op.bounds.intersects(&active.region) || !op.clip.bounds.intersects(&active.region) {
-            continue;
-        }
-        let key = op.clip.key(origin, sample);
-        let mask = masks
-            .entry(key)
-            .or_insert_with(|| mask_for(&op.clip, key, w, h, origin, sample));
-        let mask = mask.as_ref();
-        match &op.kind {
-            Kind::Quad {
-                bounds,
-                radii,
-                background,
-                border_widths,
-                border_color,
-            } => draw_quad(
-                &mut pixmap,
-                bounds,
-                radii,
-                background,
-                border_widths,
-                border_color,
-                origin,
-                sample,
-                mask,
-            ),
-            Kind::Path {
-                contours,
-                rule,
-                color,
-            } => draw_path(&mut pixmap, contours, *rule, *color, origin, sample, mask),
-            Kind::Image {
-                bounds,
-                image_bounds,
-                corners,
-                image,
-                frame,
-            } => draw_image(
-                &mut pixmap,
-                bounds,
-                image_bounds,
-                corners,
-                image,
-                *frame,
-                origin,
-                sample,
-                mask,
-            ),
-            Kind::Glyph {
-                origin: at,
-                font,
-                glyph,
-                size,
-                color,
-            } => draw_glyph(
-                &mut pixmap,
-                at,
-                *font,
-                *glyph,
-                *size,
-                *color,
-                origin,
-                sample,
-                mask,
-                system,
-            ),
-            Kind::Shadow {
-                bounds,
-                radii,
-                shadow,
-                inset,
-            } => draw_shadow(
-                &mut pixmap,
-                bounds,
-                radii,
-                shadow,
-                *inset,
-                origin,
-                sample,
-                mask,
-            ),
-        }
-    }
-    Some(pixmap)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_quad(
-    pixmap: &mut sk::Pixmap,
-    bounds: &Bounds<Pixels>,
-    radii: &[f32; 4],
-    background: &Option<Hsla>,
-    border_widths: &[f32; 4],
-    border_color: &Hsla,
-    origin: (f32, f32),
-    sample: f32,
-    mask: Option<&sk::Mask>,
-) {
-    let (x, y, w, h) = mapped(bounds, origin, sample);
-    if w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let radii = radii.map(|r| r * sample);
-    if let Some(color) = background
-        && let Some(color) = solid_color_hsla(*color)
-    {
-        let contour = shape::rounded(crate::geom::rect(x, y, w, h), shape::circular(radii), 1.0);
-        fill_contours(pixmap, &[contour], FillRule::EvenOdd, color, mask);
-    }
-    if border_widths.iter().any(|w| *w > 0.0)
-        && let Some(color) = solid_color_hsla(*border_color)
-    {
-        let widths = border_widths.map(|w| w * sample);
-        let ring = shape::ring(w, h, radii, widths, 1.0);
-        let ring: Vec<Vec<shape::Pt>> = ring
-            .into_iter()
-            .map(|c| c.into_iter().map(|(px, py)| (px + x, py + y)).collect())
-            .collect();
-        fill_contours(pixmap, &ring, FillRule::EvenOdd, color, mask);
-    }
-}
-
-fn draw_path(
-    pixmap: &mut sk::Pixmap,
-    contours: &[Vec<shape::Pt>],
-    rule: FillRule,
-    color: Hsla,
-    origin: (f32, f32),
-    sample: f32,
-    mask: Option<&sk::Mask>,
-) {
-    let Some(color) = solid_color_hsla(color) else {
-        return;
-    };
-    let mapped: Vec<Vec<shape::Pt>> = contours
-        .iter()
-        .map(|c| {
-            c.iter()
-                .map(|&(x, y)| ((x - origin.0) * sample, (y - origin.1) * sample))
-                .collect()
-        })
-        .collect();
-    let path = match path_of(&mapped) {
-        Some(p) => p,
-        None => return,
-    };
-    let rule = match rule {
-        FillRule::EvenOdd => sk::FillRule::EvenOdd,
-        FillRule::NonZero => sk::FillRule::Winding,
-    };
-    let mut paint = sk::Paint::default();
-    paint.set_color(color);
-    paint.anti_alias = true;
-    pixmap.fill_path(&path, &paint, rule, sk::Transform::identity(), mask);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_image(
-    pixmap: &mut sk::Pixmap,
-    bounds: &Bounds<Pixels>,
-    image_bounds: &Bounds<Pixels>,
-    corners: &[f32; 4],
-    image: &Arc<RenderImage>,
-    frame: usize,
-    origin: (f32, f32),
-    sample: f32,
-    mask: Option<&sk::Mask>,
-) {
-    let Some(source) = crate::canvas::premultiplied(
-        image.size(frame).width.0.max(0) as u32,
-        image.size(frame).height.0.max(0) as u32,
-        image.as_bytes(frame).unwrap_or(&[]),
-    )
-    .ok() else {
-        return;
-    };
-    let (sw, sh) = (source.width() as f32, source.height() as f32);
-    if sw == 0.0 || sh == 0.0 {
-        return;
-    }
-    let (ix, iy, iw, ih) = mapped(image_bounds, origin, sample);
-    let (vx, vy, vw, vh) = mapped(&bounds.intersect(image_bounds), origin, sample);
-    if iw <= 0.0 || ih <= 0.0 || vw <= 0.0 || vh <= 0.0 {
-        return;
-    }
-    // The pattern's transform maps the image to the destination (the
-    // rasterizer applies it the other way around): a source pixel of the
-    // `sw` × `sh` image lands at its place in `image_bounds`.
-    let transform = sk::Transform::from_translate(ix, iy).pre_scale(iw / sw, ih / sh);
-    let pattern = sk::Pattern::new(
-        source.as_ref(),
-        sk::SpreadMode::Pad,
-        sk::FilterQuality::Bilinear,
-        1.0,
-        transform,
-    );
-    let paint = sk::Paint {
-        shader: pattern,
-        anti_alias: true,
-        ..Default::default()
-    };
-    let visible = shape::rounded(
-        crate::geom::rect(vx, vy, vw, vh),
-        shape::circular(corners.map(|c| c * sample)),
-        1.0,
-    );
-    let Some(path) = path_of(&[visible]) else {
-        return;
-    };
-    pixmap.fill_path(
-        &path,
-        &paint,
-        sk::FillRule::Winding,
-        sk::Transform::identity(),
-        mask,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_glyph(
-    pixmap: &mut sk::Pixmap,
-    at: &Point<Pixels>,
-    font: FontId,
-    glyph: GlyphId,
-    size: Pixels,
-    color: Hsla,
-    region: (f32, f32),
-    sample: f32,
-    mask: Option<&sk::Mask>,
-    system: &TextSystem,
-) {
-    let Some(color) = solid_color_hsla(color) else {
-        return;
-    };
-    let Some((outline, upem)) = crate::canvas::glyph_outline(system, font, glyph.0 as u16) else {
-        return;
-    };
-    let k = f32::from(size) * sample / upem.max(1) as f32;
-    let tx = (f32::from(at.x) - region.0) * sample;
-    let ty = (f32::from(at.y) - region.1) * sample;
-    let transform = sk::Transform::from_translate(tx, ty).pre_scale(k, -k);
-    let mut paint = sk::Paint::default();
-    paint.set_color(color);
-    paint.anti_alias = true;
-    pixmap.fill_path(&outline, &paint, sk::FillRule::Winding, transform, mask);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_shadow(
-    pixmap: &mut sk::Pixmap,
-    bounds: &Bounds<Pixels>,
-    radii: &[f32; 4],
-    shadow: &BoxShadow,
-    inset: bool,
-    origin: (f32, f32),
-    sample: f32,
-    mask: Option<&sk::Mask>,
-) {
-    let Some(color) = solid_color_hsla(shadow.color) else {
-        return;
-    };
-    let (x, y, w, h) = mapped(bounds, origin, sample);
-    if w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let spread = f32::from(shadow.spread_radius) * sample;
-    let dx = f32::from(shadow.offset.x) * sample;
-    let dy = f32::from(shadow.offset.y) * sample;
-    let sigma = f32::from(shadow.blur_radius) * sample;
-    let (pw, ph) = (pixmap.width(), pixmap.height());
-    let Some(mut shadow_mask) = sk::Mask::new(pw, ph) else {
-        return;
-    };
-    if inset {
-        // An inset shadow is the ring between the box and a hole moved by
-        // the offset and shrunk by the spread, blurred and tinted.
-        let outer = shape::rounded(
-            crate::geom::rect(x, y, w, h),
-            shape::circular(radii.map(|r| r * sample)),
-            1.0,
-        );
-        let mut contours = vec![outer];
-        let (hw, hh) = ((w - 2.0 * spread).max(0.0), (h - 2.0 * spread).max(0.0));
-        if hw > 0.0 && hh > 0.0 {
-            contours.push(shape::rounded(
-                crate::geom::rect(x + dx + spread, y + dy + spread, hw, hh),
-                shape::circular(radii.map(|r| (r * sample - spread).max(0.0))),
-                1.0,
-            ));
-        }
-        let Some(path) = path_of(&contours) else {
-            return;
-        };
-        shadow_mask.fill_path(
-            &path,
-            sk::FillRule::EvenOdd,
-            true,
-            sk::Transform::identity(),
-        );
-    } else {
-        // The box's shape, grown by the spread and moved by the offset.
-        let grown = radii.map(|r| {
-            if r > 0.0 {
-                (r * sample + spread).max(0.0)
-            } else {
-                0.0
-            }
-        });
-        let shape = shape::rounded(
-            crate::geom::rect(
-                x + dx - spread,
-                y + dy - spread,
-                w + 2.0 * spread,
-                h + 2.0 * spread,
-            ),
-            shape::circular(grown),
-            1.0,
-        );
-        let Some(path) = path_of(&[shape]) else {
-            return;
-        };
-        shadow_mask.fill_path(
-            &path,
-            sk::FillRule::Winding,
-            true,
-            sk::Transform::identity(),
-        );
-    }
-    // The shadow is that shape, blurred and tinted.
-    let mut alpha = shadow_mask.data().to_vec();
-    if sigma > 0.0 {
-        crate::canvas::blur(&mut alpha, pw as usize, ph as usize, sigma as f64);
-    }
-    let mut shadow_pixmap = match sk::Pixmap::new(pw, ph) {
-        Some(p) => p,
-        None => return,
-    };
-    let (r, g, b, a) = (
-        (color.red() * 255.0).round() as u8,
-        (color.green() * 255.0).round() as u8,
-        (color.blue() * 255.0).round() as u8,
-        (color.alpha() * 255.0).round() as u8,
-    );
-    for (p, alpha) in shadow_pixmap.pixels_mut().iter_mut().zip(alpha) {
-        if alpha == 0 {
-            continue;
-        }
-        let a = (u16::from(alpha) * u16::from(a) / 255) as u8;
-        *p = sk::ColorU8::from_rgba(r, g, b, a).premultiply();
-    }
-    let paint = sk::PixmapPaint {
-        blend_mode: sk::BlendMode::SourceOver,
-        ..Default::default()
-    };
-    pixmap.draw_pixmap(
-        0,
-        0,
-        shadow_pixmap.as_ref(),
-        &paint,
-        sk::Transform::identity(),
-        mask,
-    );
-}
-
-// --- Masks, paths, colors ----------------------------------------------------
-
-/// The mask of a clip (window coordinates) in the sample pixmap: its
-/// rectangle, cut by its polygon when rounded.
-fn mask_for(
-    clip: &Clip,
-    key: ClipKey,
-    w: u32,
-    h: u32,
-    origin: (f32, f32),
-    sample: f32,
-) -> Option<sk::Mask> {
-    let (x, y, r, b) = (
-        key.rect[0] as f32,
-        key.rect[1] as f32,
-        key.rect[2] as f32,
-        key.rect[3] as f32,
-    );
-    if x <= 0.0 && y <= 0.0 && r >= w as f32 && b >= h as f32 && clip.polygon.is_none() {
-        return None;
-    }
-    let mut mask = sk::Mask::new(w, h)?;
-    // A clip with nothing in the sample: the primitive draws nothing there.
-    let Some(rect) = sk::Rect::from_ltrb(x.max(0.0), y.max(0.0), r.min(w as f32), b.min(h as f32))
-    else {
-        return Some(mask);
-    };
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return Some(mask);
-    }
-    let rect_path = sk::PathBuilder::from_rect(rect);
-    if let Some(polygon) = &clip.polygon {
-        let mapped: Vec<shape::Pt> = polygon
-            .iter()
-            .map(|&(px, py)| ((px - origin.0) * sample, (py - origin.1) * sample))
-            .collect();
-        let Some(path) = path_of(&[mapped]) else {
-            return Some(mask);
-        };
-        mask.fill_path(
-            &path,
-            sk::FillRule::Winding,
-            true,
-            sk::Transform::identity(),
-        );
-        mask.intersect_path(
-            &rect_path,
-            sk::FillRule::Winding,
-            true,
-            sk::Transform::identity(),
-        );
-    } else {
-        mask.fill_path(
-            &rect_path,
-            sk::FillRule::Winding,
-            true,
-            sk::Transform::identity(),
-        );
-    }
-    Some(mask)
-}
-
-fn fill_contours(
-    pixmap: &mut sk::Pixmap,
-    contours: &[Vec<shape::Pt>],
-    rule: FillRule,
-    color: sk::Color,
-    mask: Option<&sk::Mask>,
-) {
-    let Some(path) = path_of(contours) else {
-        return;
-    };
-    let rule = match rule {
-        FillRule::EvenOdd => sk::FillRule::EvenOdd,
-        FillRule::NonZero => sk::FillRule::Winding,
-    };
-    let mut paint = sk::Paint::default();
-    paint.set_color(color);
-    paint.anti_alias = true;
-    pixmap.fill_path(&path, &paint, rule, sk::Transform::identity(), mask);
-}
-
-fn path_of(contours: &[Vec<shape::Pt>]) -> Option<sk::Path> {
-    let mut builder = sk::PathBuilder::new();
-    let mut any = false;
-    for contour in contours {
-        if contour.len() < 3 {
-            continue;
-        }
-        builder.move_to(contour[0].0, contour[0].1);
-        for &(x, y) in &contour[1..] {
-            builder.line_to(x, y);
-        }
-        builder.close();
-        any = true;
-    }
-    any.then(|| builder.finish()).flatten()
-}
-
-fn solid_color(color: Color) -> Option<sk::Color> {
-    let (r, g, b, a) = color.to_f64();
-    if a <= 0.0 {
-        return None;
-    }
-    sk::Color::from_rgba(r as f32, g as f32, b as f32, a as f32)
-}
-
-fn solid_color_hsla(color: Hsla) -> Option<sk::Color> {
-    if color.a <= 0.0 {
-        return None;
-    }
-    let c = color.to_rgb();
-    sk::Color::from_rgba(c.r, c.g, c.b, c.a)
-}
-
-// --- Filters -----------------------------------------------------------------
-
-/// Applies `filters` in their order: the blur radii, color matrices and
-/// drop shadows the style asks for, and nothing else.
-fn apply_filters(pixmap: &mut sk::Pixmap, filters: &[Filter], view_scale: f32, sample: f32) {
-    for filter in filters {
-        match *filter {
-            Filter::Blur(radius) => blur_rgba(pixmap, radius.0.max(0.0) * view_scale * sample),
-            Filter::DropShadow {
-                offset_x,
-                offset_y,
-                blur,
-                color,
-            } => {
-                let (r, g, b, a) = color.to_f64();
-                if let Some(color) = sk::Color::from_rgba(r as f32, g as f32, b as f32, a as f32) {
-                    drop_shadow(
-                        pixmap,
-                        (
-                            offset_x.0 * view_scale * sample,
-                            offset_y.0 * view_scale * sample,
-                        ),
-                        blur.0.max(0.0) * 0.5 * view_scale * sample,
-                        color,
-                    );
-                }
-            }
-            other => {
-                if let Some(matrix) = other.color_matrix() {
-                    apply_matrix(pixmap, &matrix);
-                }
-            }
-        }
-    }
-}
-
-/// A drop shadow of what is in `pixmap` now: its alpha, blurred and
-/// tinted, drawn under it at `offset`.
-fn drop_shadow(pixmap: &mut sk::Pixmap, offset: (f32, f32), sigma: f32, color: sk::Color) {
-    let (w, h) = (pixmap.width(), pixmap.height());
-    let mut alpha: Vec<u8> = pixmap.pixels().iter().map(|p| p.alpha()).collect();
-    if sigma > 0.0 {
-        crate::canvas::blur(&mut alpha, w as usize, h as usize, sigma as f64);
-    }
-    let (r, g, b, a) = (
-        (color.red() * 255.0).round() as u8,
-        (color.green() * 255.0).round() as u8,
-        (color.blue() * 255.0).round() as u8,
-        (color.alpha() * 255.0).round() as u8,
-    );
-    let mut shadow = match sk::Pixmap::new(w, h) {
-        Some(p) => p,
-        None => return,
-    };
-    for (dst, alpha) in shadow.pixels_mut().iter_mut().zip(&alpha) {
-        if *alpha == 0 {
-            continue;
-        }
-        let a = (u16::from(*alpha) * u16::from(a) / 255) as u8;
-        *dst = sk::ColorU8::from_rgba(r, g, b, a).premultiply();
-    }
-    let paint = sk::PixmapPaint {
-        blend_mode: sk::BlendMode::DestinationOver,
-        ..Default::default()
-    };
-    pixmap.draw_pixmap(
-        offset.0.round() as i32,
-        offset.1.round() as i32,
-        shadow.as_ref(),
-        &paint,
-        sk::Transform::identity(),
-        None,
-    );
-}
-
-/// Multiplies a straight 0..1 sRGB color by `matrix` (the style's filter
-/// composed with its ancestors').
-fn apply_matrix(pixmap: &mut sk::Pixmap, matrix: &[f32; 20]) {
-    for pixel in pixmap.pixels_mut() {
-        let c = pixel.demultiply();
-        let out = crate::decor::apply_color_matrix(
-            matrix,
-            [
-                c.red() as f32 / 255.0,
-                c.green() as f32 / 255.0,
-                c.blue() as f32 / 255.0,
-                c.alpha() as f32 / 255.0,
-            ],
-        );
-        *pixel = sk::ColorU8::from_rgba(
-            (out[0] * 255.0).round() as u8,
-            (out[1] * 255.0).round() as u8,
-            (out[2] * 255.0).round() as u8,
-            (out[3] * 255.0).round() as u8,
-        )
-        .premultiply();
-    }
-}
-
-/// Multiplies a premultiplied image's alpha (all channels) by `opacity`.
-fn scale_alpha(pixmap: &mut sk::Pixmap, opacity: f32) {
-    let opacity = opacity.clamp(0.0, 1.0);
-    if opacity >= 0.999 {
-        return;
-    }
-    for pixel in pixmap.pixels_mut() {
-        let c = pixel.demultiply();
-        let a = (f32::from(c.alpha()) * opacity).round() as u8;
-        *pixel = sk::ColorU8::from_rgba(c.red(), c.green(), c.blue(), a).premultiply();
-    }
-}
-
-/// Blurs the premultiplied RGBA of `pixmap` with three box passes each way
-/// (close to a Gaussian of deviation `sigma` sample pixels).
-fn blur_rgba(pixmap: &mut sk::Pixmap, sigma: f32) {
-    if sigma <= 0.0 {
-        return;
-    }
-    let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
-    if w == 0 || h == 0 {
-        return;
-    }
-    let data = pixmap.data_mut();
-    let mut tmp = vec![0u8; data.len()];
-    for size in crate::canvas::box_sizes(sigma as f64) {
-        let r = size / 2;
-        if r == 0 {
-            continue;
-        }
-        box_pass(data, &mut tmp, w, h, r, true);
-        box_pass(&tmp, data, w, h, r, false);
-    }
-}
-
-/// One box blur of radius `r` over interleaved RGBA, along rows or columns.
-fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (lines, len, step, stride) = if horizontal {
-        (h, w, 4, w * 4)
-    } else {
-        (w, h, w * 4, 4)
-    };
-    if len == 0 {
-        return;
-    }
-    let width = (2 * r + 1) as u32;
-    for line in 0..lines {
-        let start = line * stride;
-        for channel in 0..4 {
-            let at = |i: usize| u32::from(src[start + i * step + channel]);
-            let mut sum: u32 = (0..=r.min(len - 1)).map(at).sum();
-            for i in 0..len {
-                dst[start + i * step + channel] = ((sum + width / 2) / width) as u8;
-                if i + r + 1 < len {
-                    sum += at(i + r + 1);
-                }
-                if i >= r {
-                    sum -= at(i - r);
-                }
-            }
-        }
-    }
 }
 
 /// The pixels as straight BGRA (GPUI's images), `None` where transparent.
@@ -1727,38 +1209,11 @@ fn rect_f32(bounds: &Bounds<Pixels>) -> (f32, f32, f32, f32) {
     )
 }
 
-/// `bounds` in sample pixels, relative to `origin` (window points).
-fn mapped(bounds: &Bounds<Pixels>, origin: (f32, f32), sample: f32) -> (f32, f32, f32, f32) {
-    let (x, y, w, h) = rect_f32(bounds);
-    (
-        (x - origin.0) * sample,
-        (y - origin.1) * sample,
-        w * sample,
-        h * sample,
-    )
-}
-
-fn corners_array(corners: Corners<Pixels>) -> [f32; 4] {
-    [
-        f32::from(corners.top_left),
-        f32::from(corners.top_right),
-        f32::from(corners.bottom_right),
-        f32::from(corners.bottom_left),
-    ]
-}
-
-fn edges_array(edges: gpui::Edges<Pixels>) -> [f32; 4] {
-    [
-        f32::from(edges.top),
-        f32::from(edges.right),
-        f32::from(edges.bottom),
-        f32::from(edges.left),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use gpui::TextSystem;
+
+    use super::{filters::blur_rgba, *};
 
     fn system() -> TextSystem {
         TextSystem::new(Arc::new(gpui::NoopTextSystem::new()))
@@ -1774,13 +1229,14 @@ mod tests {
         );
         Active {
             id: 1,
+            view: region,
             region,
             px: rect,
             sample,
             view_scale: 1.0,
             end: 0,
             hash: HASH_START,
-            cacheable: true,
+            unsampled: false,
         }
     }
 
@@ -1826,17 +1282,21 @@ mod tests {
         [c.red(), c.green(), c.blue(), c.alpha()]
     }
 
+    fn replay(ops: &[Logged], active: &Active, base: Color) -> Option<sk::Pixmap> {
+        rasterize(
+            ops,
+            active,
+            base,
+            &system(),
+            None,
+            &mut ImageCache::default(),
+        )
+    }
+
     #[test]
     fn a_quad_is_replayed_over_the_window_color() {
         let ops = [quad(2.0, 2.0, 4.0, 4.0, gpui::red())];
-        let pixmap = rasterize(
-            &ops,
-            &active([0, 0, 10, 10], 1.0),
-            Color(0xffff_ffff),
-            &system(),
-            None,
-        )
-        .unwrap();
+        let pixmap = replay(&ops, &active([0, 0, 10, 10], 1.0), Color(0xffff_ffff)).unwrap();
         let inside = rgb(&pixmap, 3, 3);
         assert!(
             inside[0] > 200 && inside[1] < 40 && inside[2] < 40,
@@ -1856,12 +1316,26 @@ mod tests {
         let bytes = vec![0, 0, 255, 255, 0, 255, 0, 255];
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(8.0)));
         let ops = [image_op(bytes, 2, 1, bounds)];
-        let pixmap =
-            rasterize(&ops, &active([0, 0, 8, 8], 1.0), Color(0), &system(), None).unwrap();
+        let pixmap = replay(&ops, &active([0, 0, 8, 8], 1.0), Color(0)).unwrap();
         let left = rgb(&pixmap, 1, 4);
         let right = rgb(&pixmap, 6, 4);
         assert!(left[0] > 200 && left[1] < 40, "left: {left:?}");
         assert!(right[1] > 200 && right[0] < 40, "right: {right:?}");
+    }
+
+    #[test]
+    fn an_image_is_converted_once_a_frame() {
+        // Two pixels: red left, green right (BGRA, as GPUI's images).
+        let bytes = vec![0, 0, 255, 255, 0, 255, 0, 255];
+        let pixels = image::RgbaImage::from_raw(2, 1, bytes).unwrap();
+        let render = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+        let mut cache = ImageCache::default();
+        let first = cache.source(&render, 0).unwrap() as *const sk::Pixmap;
+        let second = cache.source(&render, 0).unwrap() as *const sk::Pixmap;
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(cache.sources.len(), 1);
+        cache.clear();
+        assert!(cache.sources.is_empty());
     }
 
     #[test]
@@ -1877,8 +1351,7 @@ mod tests {
         {
             *recorded = bounds;
         }
-        let pixmap =
-            rasterize(&[op], &active([0, 0, 8, 8], 1.0), Color(0), &system(), None).unwrap();
+        let pixmap = replay(&[op], &active([0, 0, 8, 8], 1.0), Color(0)).unwrap();
         // The left half (outside the image's shown part) is transparent.
         assert_eq!(rgb(&pixmap, 1, 4)[3], 0);
         // The shown half shows the image's right half.
@@ -1903,14 +1376,7 @@ mod tests {
                 border_color: gpui::transparent_black(),
             },
         };
-        let pixmap = rasterize(
-            &[op],
-            &active([0, 0, 10, 10], 1.0),
-            Color(0),
-            &system(),
-            None,
-        )
-        .unwrap();
+        let pixmap = replay(&[op], &active([0, 0, 10, 10], 1.0), Color(0)).unwrap();
         assert!(rgb(&pixmap, 1, 5)[3] > 200);
         assert_eq!(rgb(&pixmap, 7, 5)[3], 0);
     }
@@ -1933,6 +1399,73 @@ mod tests {
         assert!(edge[0] > 20 && edge[1] > 20, "edge not mixed: {edge:?}");
         let left = rgb(&pixmap, 0, 2);
         assert!(left[0] > left[1], "left edge not red: {left:?}");
+    }
+
+    #[test]
+    fn a_path_hashes_its_shape() {
+        let path = |contours: Vec<Vec<shape::Pt>>| Kind::Path {
+            contours,
+            rule: FillRule::NonZero,
+            color: gpui::red(),
+        };
+        let first = path(vec![vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0)]]).hash(HASH_START);
+        let same = path(vec![vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0)]]).hash(HASH_START);
+        let moved = path(vec![vec![(0.0, 0.0), (3.0, 0.0), (2.0, 2.0)]]).hash(HASH_START);
+        let split = path(vec![
+            vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0)],
+            vec![(4.0, 4.0), (5.0, 4.0), (5.0, 5.0)],
+        ])
+        .hash(HASH_START);
+        assert_eq!(first, same);
+        assert_ne!(first, moved);
+        // Two contours do not hash like one with the same points run together.
+        assert_ne!(first, split);
+    }
+
+    #[test]
+    fn a_primitive_outside_the_union_is_not_logged() {
+        let mut active = active([0, 0, 10, 10], 1.0);
+        active.end = OPEN;
+        let union = active.region;
+        let mut recorder = Recorder {
+            active: vec![active],
+            union: Some(union),
+            ..Default::default()
+        };
+        let quad_at = |x: f32| {
+            let bounds = Bounds::new(point(px(x), px(x)), size(px(2.0), px(2.0)));
+            (
+                Kind::Quad {
+                    bounds,
+                    radii: [0.0; 4],
+                    background: Some(gpui::red()),
+                    border_widths: [0.0; 4],
+                    border_color: gpui::transparent_black(),
+                },
+                bounds,
+            )
+        };
+        let (far, far_bounds) = quad_at(100.0);
+        recorder.push(far, far_bounds, &clip());
+        assert!(recorder.ops.is_empty());
+        let (near, near_bounds) = quad_at(2.0);
+        recorder.push(near, near_bounds, &clip());
+        assert_eq!(recorder.ops.len(), 1);
+    }
+
+    #[test]
+    fn unsampled_marks_only_the_views_it_meets() {
+        let mut first = active([0, 0, 10, 10], 1.0);
+        first.end = OPEN;
+        let mut second = active([100, 100, 10, 10], 1.0);
+        second.end = OPEN;
+        let mut recorder = Recorder {
+            active: vec![first, second],
+            ..Default::default()
+        };
+        recorder.unsampled(Bounds::new(point(px(2.0), px(2.0)), size(px(2.0), px(2.0))));
+        assert!(recorder.active[0].unsampled);
+        assert!(!recorder.active[1].unsampled);
     }
 
     #[test]

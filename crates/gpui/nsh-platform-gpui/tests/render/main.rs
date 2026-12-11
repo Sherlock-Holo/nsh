@@ -640,6 +640,195 @@ fn backdrop_scroll(cx: &mut HeadlessAppContext, output: Option<&Path>) {
     );
 }
 
+/// A rotated one-color SVG behind the glass: GPUI draws it with
+/// `paint_svg`, which a backdrop cannot replay. The bar is therefore not
+/// drawn at all (the red/green edge under it stays sharp) rather than
+/// painted over the icon.
+fn backdrop_unsampled_app() -> String {
+    format!(
+        r##"
+import {{ mount, Image, View }} from "nsh";
+
+const ICON = "{icon}";
+
+function App() {{
+  return (
+    <View style={{{{ flex: 1, backgroundColor: "#ffffff" }}}}>
+      <View style={{{{ position: "absolute", left: 20, top: 20, width: 100, height: 80, backgroundColor: "#ff0000" }}}} />
+      <View style={{{{ position: "absolute", left: 120, top: 20, width: 100, height: 80, backgroundColor: "#00ff00" }}}} />
+      <Image src={{ICON}} style={{{{ position: "absolute", left: 150, top: 30, width: 40, height: 20, transform: [{{ rotate: "90deg" }}] }}}} />
+      <View style={{{{ position: "absolute", left: 30, top: 40, width: 180, height: 40, borderRadius: 20, backgroundColor: "rgba(0, 0, 0, 0.25)", backdropFilter: "blur(10px)" }}}} />
+    </View>
+  );
+}}
+mount(App);
+"##,
+        icon = half_icon("#000000"),
+    )
+}
+
+/// The bar over a `paint_svg` icon is not drawn: the edge of the red and
+/// green under it stays sharp, where a drawn backdrop would blur it.
+fn backdrop_unsampled(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &backdrop_unsampled_app());
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let left = pixel(&shot, scale, (118.0, 60.0));
+        let right = pixel(&shot, scale, (122.0, 60.0));
+        let sharp = left[0] > 150 && left[1] < 40 && right[1] > 150 && right[0] < 40;
+        if sharp {
+            if let Some(output) = output {
+                let path = output.join("backdrop-unsampled.png");
+                shot.save(&path).unwrap();
+                println!("render: backdrop unsampled screenshot: {}", path.display());
+            }
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                let path = output.join("backdrop-unsampled-failed.png");
+                shot.save(&path).unwrap();
+                panic!(
+                    "the backdrop was drawn over content it cannot sample (edge {left:?} {right:?}; screenshot: {})",
+                    path.display()
+                );
+            }
+            panic!("the backdrop was drawn over content it cannot sample ({left:?} {right:?})");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Forty frosted cards in a grid, each over its own square: enough open
+/// backdrops that the per-primitive test needs a spatial index.
+fn backdrop_many_app() -> String {
+    r##"
+import { mount, View } from "nsh";
+
+const CELLS = Array.from({ length: 40 }, (_, i) => i);
+
+function App() {
+  const at = (i: number) => ({ position: "absolute", left: 4 + (i % 10) * 23, top: 4 + Math.floor(i / 10) * 32, width: 22, height: 30 });
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      {CELLS.map((i) => (
+        <View key={`c${i}`} style={{ ...at(i), backgroundColor: i % 2 ? "#ff0000" : "#0000ff" }} />
+      ))}
+      {CELLS.map((i) => (
+        <View key={`g${i}`} style={{ ...at(i), borderRadius: 4, backgroundColor: "rgba(255, 255, 255, 0.3)", backdropFilter: "blur(2px)" }} />
+      ))}
+    </View>
+  );
+}
+mount(App);
+"##
+    .into()
+}
+
+/// Each of the forty cards samples the square under it (the grid path is
+/// used with this many open backdrops).
+fn backdrop_many(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &backdrop_many_app());
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        // The first card (blue under it), then the second (red under it).
+        let blue = pixel(&shot, scale, (10.0, 15.0));
+        let red = pixel(&shot, scale, (33.0, 15.0));
+        if blue[2] > 180 && blue[0] < 100 && red[0] > 180 && red[2] < 100 {
+            if let Some(output) = output {
+                let path = output.join("backdrop-many.png");
+                shot.save(&path).unwrap();
+                println!("render: backdrop many screenshot: {}", path.display());
+            }
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                let path = output.join("backdrop-many-failed.png");
+                shot.save(&path).unwrap();
+                panic!(
+                    "forty cards do not sample their squares: {red:?} {blue:?} (screenshot: {})",
+                    path.display()
+                );
+            }
+            panic!("forty cards do not sample their squares: {red:?} {blue:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A logger that keeps the `backdrop:` lines (`nsh::perf`).
+struct BackdropLog {
+    lines: Mutex<Vec<String>>,
+}
+
+static BACKDROP_LOG: BackdropLog = BackdropLog {
+    lines: Mutex::new(Vec::new()),
+};
+
+impl log::Log for BackdropLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "nsh::perf"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if record.target() != "nsh::perf" {
+            return;
+        }
+        let line = record.args().to_string();
+        if line.starts_with("backdrop:") {
+            self.lines.lock().unwrap().push(line);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// A still bar makes its image once: the frames after it reuse it, so no
+/// `backdrop:` line (written when an image is made) appears at rest.
+fn backdrop_cache(cx: &mut HeadlessAppContext) {
+    if log::set_logger(&BACKDROP_LOG).is_err() {
+        println!("render: a logger is already installed; backdrop cache check skipped");
+        return;
+    }
+    log::set_max_level(log::LevelFilter::Debug);
+    let window = open(cx, &backdrop_app(true));
+    // Wait for the first image, then let startup-only changes settle.
+    let start = Instant::now();
+    while BACKDROP_LOG.lines.lock().unwrap().is_empty() {
+        draw(cx, window);
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("the backdrop was never made");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let settle = Instant::now();
+    while settle.elapsed() < Duration::from_millis(500) {
+        draw(cx, window);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    BACKDROP_LOG.lines.lock().unwrap().clear();
+    for _ in 0..30 {
+        draw(cx, window);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let remade = BACKDROP_LOG.lines.lock().unwrap().len();
+    // Later fixtures and the benchmark need no debug lines formatted, and
+    // the tests after this one are not about the log.
+    log::set_max_level(log::LevelFilter::Off);
+    BACKDROP_LOG.lines.lock().unwrap().clear();
+    assert_eq!(
+        remade, 0,
+        "the cached backdrop was made again {remade} time(s) at rest"
+    );
+}
+
 fn main() {
     if !cfg!(feature = "js") {
         eprintln!("no JS engine here: skipped");
@@ -682,8 +871,18 @@ fn main() {
         println!("render: a backdrop samples the glyphs behind it: ok");
         backdrop_two(&mut cx, output.as_deref());
         println!("render: two backdrops sample their own content: ok");
+        backdrop_many(&mut cx, output.as_deref());
+        println!("render: many backdrops sample their own content: ok");
+        // Before the scrolling fixture: its timer keeps redrawing its
+        // window, which would make images while this one is watched.
+        backdrop_cache(&mut cx);
+        println!("render: a still backdrop is not made again: ok");
         backdrop_scroll(&mut cx, output.as_deref());
         println!("render: a backdrop follows scrolling content: ok");
+        if cfg!(feature = "svg") {
+            backdrop_unsampled(&mut cx, output.as_deref());
+            println!("render: a backdrop skips content it cannot sample: ok");
+        }
     }
     shows(
         &mut cx,
@@ -921,6 +1120,7 @@ fn backdrop_frames(cx: &mut HeadlessAppContext) {
         ("bar without a filter", backdrop_app(false), false),
         ("bar at rest", backdrop_app(true), false),
         ("bar over scrolling bands", backdrop_scroll_app(), true),
+        ("40 frosted cards", backdrop_many_app(), false),
     ] {
         let window = open(cx, &code);
         let warm = Instant::now();

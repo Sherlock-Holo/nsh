@@ -943,13 +943,17 @@ impl ComponentItem {
 }
 
 impl Hosted for ComponentItem {
-    fn draw(&self, cx: &mut DrawCx<'_>, _size: (f32, f32)) {
+    fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
         let Some(mut element) = self.element.borrow_mut().take() else {
             return;
         };
         if cx.culled() {
             return;
         }
+        // Its element paints straight into GPUI's scene, which a backdrop
+        // cannot replay: a backdrop over it leaves it unblurred instead of
+        // painting an image that would erase it.
+        cx.unsampled(cx.rect(0.0, 0.0, size.0, size.1));
         // In the namespace it was prepainted in, as GPUI requires.
         let id = ("nsh-native", self.id as usize);
         cx.paint(|window, app| {
@@ -1050,6 +1054,9 @@ fn placeholder(cx: &mut DrawCx<'_>, size: (f32, f32), text: &'static str) {
     let line_height = px(font_size * 1.3);
     let color = cx.color(nsh_core::Color::rgba(140, 140, 140, 255));
     let center = cx.map(size.0 / 2.0, size.1 / 2.0);
+    // Shaped and painted by GPUI's text system directly, not logged for a
+    // backdrop: it leaves the placeholder unblurred.
+    cx.unsampled(cx.rect(0.0, 0.0, size.0, size.1));
     cx.paint(|window, app| {
         let run = gpui::TextRun {
             len: text.len(),
